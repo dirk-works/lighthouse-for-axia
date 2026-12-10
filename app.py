@@ -41,6 +41,14 @@ DEFAULT_SEGMENT_MAP = {
     "white": 5,
 }
 
+DEFAULT_SEGMENT_LABELS = {
+    "red": "ON AIR",
+    "yellow": "HOT MIC",
+    "green": "PHONE",
+    "blue": "CODEC",
+    "white": "DOOR",
+}
+
 
 # ---------------------------------------------------------------------------
 # Pydantic Models
@@ -76,6 +84,10 @@ class DeviceConfig(BaseModel):
         default_factory=lambda: dict(DEFAULT_SEGMENT_MAP),
         description="Logical Litt color -> Axia GPO Pin (1-5)",
     )
+    segment_labels: Dict[str, str] = Field(
+        default_factory=lambda: dict(DEFAULT_SEGMENT_LABELS),
+        description="Custom display label per Litt segment",
+    )
 
 
 class DeviceCreateRequest(BaseModel):
@@ -85,15 +97,11 @@ class DeviceCreateRequest(BaseModel):
     gpio_port: int = Field(default=1, ge=1, le=16)
     active_low: bool = Field(default=True)
     segment_pin_map: Optional[Dict[str, int]] = None
+    segment_labels: Optional[Dict[str, str]] = None
 
 
-# ---------------------------------------------------------------------------
-# Predefined Studio Alert Presets
-# ---------------------------------------------------------------------------
-ALERT_PRESETS: Dict[str, Dict[str, SegmentPattern]] = {
-    "off": {seg: SegmentPattern(mode="off") for seg in DEFAULT_SEGMENT_MAP},
-    "on_air": {
-        "red": SegmentPattern(mode="solid"),
+class SegmentLabelsUpdateRequest(BaseModel):
+    segment_labels: Dict[str, str]
     },
     "mic_hot_standby": {
         "red": SegmentPattern(mode="flash", on_ms=600, off_ms=600),
@@ -183,6 +191,7 @@ class AxiaLittDriver:
             "gpio_port": self.config.gpio_port,
             "active_low": self.config.active_low,
             "segment_pin_map": self.config.segment_pin_map,
+            "segment_labels": self.config.segment_labels,
             "connected": self.connected,
             "last_error": self.last_error,
             "current_alert": self.current_alert,
@@ -404,6 +413,7 @@ class LighthouseRegistry:
             gpio_port=req.gpio_port,
             active_low=req.active_low,
             segment_pin_map=req.segment_pin_map or dict(DEFAULT_SEGMENT_MAP),
+            segment_labels=req.segment_labels or dict(DEFAULT_SEGMENT_LABELS),
         )
         drv = AxiaLittDriver(cfg)
         self.drivers[cfg.id] = drv
@@ -486,6 +496,19 @@ async def delete_device(device_id: str):
         return {"status": "deleted", "id": device_id}
     except KeyError:
         raise HTTPException(status_code=404, detail="Device not found")
+
+
+@app.patch("/api/devices/{device_id}/labels")
+async def update_device_labels(device_id: str, payload: SegmentLabelsUpdateRequest):
+    drv = registry.drivers.get(device_id)
+    if not drv:
+        raise HTTPException(status_code=404, detail="Device not found")
+    for seg, lbl in payload.segment_labels.items():
+        if seg in drv.config.segment_labels and lbl.strip():
+            drv.config.segment_labels[seg] = lbl.strip().upper()[:14]
+    registry.persist_current()
+    await ws_manager.broadcast({"type": "device_update", "device": drv.get_snapshot()})
+    return {"status": "updated", "device": drv.get_snapshot()}
 
 
 @app.post("/api/devices/{device_id}/alert/{alert_name}")
@@ -617,85 +640,21 @@ STUDIO_HTML = """<!DOCTYPE html>
       border-color: #ffffff;
       box-shadow: 0 0 24px rgba(255, 255, 255, 0.9), inset 0 0 12px rgba(255, 255, 255, 0.95);
     }
-
-    /* Digital Clock Glow */
-    .clock-red-glow {
-      color: #ff1a1a;
-      text-shadow: 0 0 18px rgba(255, 26, 26, 0.55);
-    }
-    .clock-green-glow {
-      color: #00e640;
-      text-shadow: 0 0 16px rgba(0, 230, 64, 0.45);
-    }
   </style>
 </head>
 <body class="min-h-screen flex flex-col justify-between bg-black text-zinc-200">
 
-  <!-- MAIN WORKSPACE GRID -->
-  <div id="app-shell" class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-1.5 p-1.5">
-
-    <!-- LEFT COLUMN: BROADCAST STUDIO CLOCK & MASTER TALLY -->
-    <div class="lg:col-span-4 bg-black border border-[#262626] flex flex-col items-center justify-between p-4 relative">
-      <div class="w-full flex items-center justify-between text-[11px] font-mono-tech text-zinc-500 tracking-widest">
-        <span>MASTER STUDIO CLOCK</span>
-        <span id="ws-badge" class="px-1.5 py-0.5 bg-zinc-900 border border-zinc-800 text-emerald-400">WS LINK</span>
-      </div>
-
-      <!-- Analog Dot Ring + Digital Red Readout -->
-      <div class="relative w-64 h-64 sm:w-72 sm:h-72 my-4 flex items-center justify-center">
-        <svg id="clock-ring" viewBox="0 0 260 260" class="w-full h-full absolute inset-0"></svg>
-        <div class="z-10 text-center">
-          <div id="clock-hm" class="font-mono-tech text-5xl sm:text-6xl font-extrabold tracking-tight clock-red-glow">12:00</div>
-          <div id="clock-sec" class="font-mono-tech text-3xl sm:text-4xl font-extrabold mt-1 clock-red-glow">00</div>
-          <div id="clock-date" class="font-mono-tech text-xs sm:text-sm font-bold tracking-widest text-zinc-400 mt-3 uppercase">THU 10 DEC 2026</div>
-        </div>
-      </div>
-
-      <!-- Master Global Broadcast Alert Triggers -->
-      <div class="w-full border-t border-[#262626] pt-3">
-        <div class="text-[10px] font-bold tracking-widest text-zinc-500 uppercase mb-2">MASTER ALL-TOWER OVERRIDE</div>
-        <div class="grid grid-cols-3 gap-1.5">
-          <button onclick="broadcastPreset('on_air')" class="py-2 px-2 bg-[#1a0808] hover:bg-red-950 border border-red-900/70 text-red-400 font-bold text-xs tracking-wider uppercase transition">
-            ALL ON AIR
-          </button>
-          <button onclick="broadcastPreset('eas_emergency')" class="py-2 px-2 bg-[#1f1605] hover:bg-amber-950 border border-amber-800/70 text-amber-400 font-bold text-xs tracking-wider uppercase transition">
-            ALL ALERT
-          </button>
-          <button onclick="broadcastPreset('off')" class="py-2 px-2 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 font-bold text-xs tracking-wider uppercase transition">
-            ALL CLEAR
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- RIGHT 8 COLUMNS: TOP TALLY BANNERS + MAIN DEVICE PREVIEW / SETUP VIEW -->
-    <div class="lg:col-span-8 flex flex-col gap-1.5">
-
-      <!-- TOP ROW: ON AIR / ALERT ACTIVE / TO TOP OF HOUR COUNTDOWN -->
-      <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
-        <div id="banner-on-air" class="sm:col-span-5 studio-panel flex items-center justify-center py-5 px-4 transition-colors">
-          <span id="banner-on-air-text" class="text-3xl sm:text-4xl font-extrabold tracking-widest text-[#27272a]">ON AIR</span>
-        </div>
-
-        <div id="banner-alert" class="sm:col-span-4 studio-panel flex flex-col items-center justify-center py-5 px-4 relative transition-colors">
-          <span id="banner-alert-text" class="text-2xl sm:text-3xl font-extrabold tracking-widest text-[#27272a]">STANDBY</span>
-          <span id="banner-device-count" class="absolute bottom-1.5 right-2 px-1.5 py-0.5 text-[10px] font-mono-tech font-bold bg-amber-500/20 border border-amber-500/50 text-amber-400">
-            0 TOWERS
-          </span>
-        </div>
-
-        <div class="sm:col-span-3 studio-panel flex flex-col justify-between p-2.5">
-          <div class="text-[10px] font-bold tracking-widest text-zinc-400 uppercase">TO TOP OF HOUR</div>
-          <div id="toh-countdown" class="font-mono-tech text-3xl sm:text-4xl font-extrabold text-right clock-green-glow tracking-tight my-1">-59:59</div>
-          <div id="toh-target" class="font-mono-tech text-[11px] font-bold text-right text-zinc-400">TO 13:00:00</div>
-        </div>
-      </div>
+  <!-- MAIN WORKSPACE GRID (FULL-WIDTH SIGNAL MONITOR) -->
+  <div id="app-shell" class="flex-1 flex flex-col gap-1.5 p-1.5">
 
       <!-- VIEW SWITCHER BAR -->
       <div class="studio-panel px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
           <span id="view-title" class="text-xs font-extrabold tracking-widest uppercase text-zinc-300">LIVE SIGNAL TOWERS // REAL-TIME TELEMETRY</span>
+          <span id="banner-device-count" class="ml-1 px-1.5 py-0.5 text-[10px] font-mono-tech font-bold bg-amber-500/20 border border-amber-500/50 text-amber-400">
+            0 TOWERS
+          </span>
         </div>
         <div class="flex items-center gap-1.5">
           <button id="btn-nav-main" onclick="switchView('main')" class="px-3 py-1 text-xs font-bold tracking-wider uppercase bg-zinc-200 text-black border border-white transition">
@@ -707,135 +666,147 @@ STUDIO_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- VIEW 1: MAIN REAL-TIME YELLOWTEC LITT DEVICE MONITOR -->
+      <!-- VIEW 1: MAIN REAL-TIME YELLOWTEC LITT DEVICE MONITOR (READ-ONLY STATUS DISPLAY) -->
       <div id="view-main" class="flex-1 flex flex-col gap-1.5">
-        <div id="devices-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-1.5 flex-1"></div>
+        <div id="devices-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-1.5 flex-1"></div>
 
         <!-- Bottom Status Strip -->
-        <div class="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
-          <div class="sm:col-span-8 studio-panel flex flex-col justify-between">
-            <div class="studio-header-bar px-2.5 py-1 text-zinc-400 flex justify-between">
-              <span>CUSTOM SEGMENT PATTERN GENERATOR</span>
-              <span class="text-zinc-500">LWRP TCP/93</span>
-            </div>
-            <div class="p-2.5 flex flex-wrap items-center gap-2 text-xs">
-              <select id="custom-device-select" class="bg-black border border-zinc-700 text-zinc-200 font-mono-tech px-2 py-1.5 text-xs focus:outline-none focus:border-zinc-400">
-                <option value="">SELECT TOWER...</option>
-              </select>
-              <select id="custom-seg-select" class="bg-black border border-zinc-700 text-zinc-200 font-mono-tech px-2 py-1.5 text-xs uppercase">
-                <option value="red">RED SEG</option>
-                <option value="yellow">YELLOW SEG</option>
-                <option value="green">GREEN SEG</option>
-                <option value="blue">BLUE SEG</option>
-                <option value="white">WHITE SEG</option>
-              </select>
-              <select id="custom-mode-select" class="bg-black border border-zinc-700 text-zinc-200 font-mono-tech px-2 py-1.5 text-xs uppercase">
-                <option value="solid">SOLID ON</option>
-                <option value="flash">FLASH (250MS)</option>
-                <option value="pulse_sequence">DOUBLE STROBE</option>
-                <option value="off">OFF</option>
-              </select>
-              <button onclick="applySingleSegmentOverride()" class="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-white font-bold uppercase tracking-wider text-xs transition">
-                SEND PATTERN
-              </button>
-            </div>
+        <div class="studio-panel flex flex-wrap items-center justify-between px-3 py-2 font-mono-tech text-xs gap-4">
+          <div class="flex items-center gap-4">
+            <span class="text-zinc-500">PROTOCOL: <strong class="text-zinc-200">AXIA LWRP</strong></span>
+            <span class="text-zinc-700">|</span>
+            <span class="text-zinc-500">ACTIVE NODES: <strong id="stat-online-count" class="text-emerald-400">0 / 0</strong></span>
+            <span class="text-zinc-700">|</span>
+            <span id="ws-badge" class="text-emerald-400">WS LINK</span>
           </div>
-
-          <div class="sm:col-span-4 studio-panel flex flex-col justify-between">
-            <div class="studio-header-bar px-2.5 py-1 flex justify-between items-center">
-              <span class="text-zinc-400">ENGINE</span>
-              <span class="text-emerald-400 font-mono-tech">SYNC</span>
-            </div>
-            <div class="p-2.5 font-mono-tech text-xs space-y-1">
-              <div class="flex justify-between">
-                <span class="text-zinc-500">PROTOCOL</span>
-                <span class="text-zinc-200">AXIA LWRP</span>
-              </div>
-              <div class="flex justify-between">
-                <span class="text-zinc-500">ACTIVE NODES</span>
-                <span id="stat-online-count" class="text-emerald-400">0 / 0</span>
-              </div>
-              <div class="flex justify-between">
-                <span class="text-zinc-500">TELEMETRY</span>
-                <span class="text-zinc-200">&lt; 5 ms</span>
-              </div>
-            </div>
-          </div>
+          <span class="text-zinc-500">TELEMETRY SYNC &lt; 5 ms</span>
         </div>
       </div>
 
-      <!-- VIEW 2: DEDICATED DEVICE SETUP SCREEN -->
+      <!-- VIEW 2: DEDICATED DEVICE SETUP & SEGMENT PATTERN GENERATOR SCREEN -->
       <div id="view-setup" class="hidden flex-1 grid grid-cols-1 xl:grid-cols-12 gap-1.5">
-        <div class="xl:col-span-5 studio-panel flex flex-col">
-          <div class="studio-header-bar px-3 py-2 text-zinc-300 flex justify-between items-center">
-            <span>ADD AXIA GPIO / MIXED SIGNAL NODE</span>
-            <span class="text-emerald-400 font-mono-tech">+ NEW</span>
+        <div class="xl:col-span-5 flex flex-col gap-1.5">
+          <!-- Add Node Form -->
+          <div class="studio-panel flex flex-col">
+            <div class="studio-header-bar px-3 py-2 text-zinc-300 flex justify-between items-center">
+              <span>ADD AXIA GPIO / MIXED SIGNAL NODE</span>
+              <span class="text-emerald-400 font-mono-tech">+ NEW</span>
+            </div>
+            <form id="add-device-form" onsubmit="handleAddDevice(event)" class="p-3.5 space-y-3 text-xs">
+              <div>
+                <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">TOWER / STUDIO LABEL</label>
+                <input type="text" id="dev-name" required placeholder="e.g. STUDIO A LITT"
+                  class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech uppercase focus:outline-none focus:border-emerald-500" />
+              </div>
+
+              <div class="grid grid-cols-3 gap-2">
+                <div class="col-span-2">
+                  <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">AXIA NODE IP ADDRESS</label>
+                  <input type="text" id="dev-host" required placeholder="192.168.1.100"
+                    class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">LWRP PORT</label>
+                  <input type="number" id="dev-port" value="93" required min="1" max="65535"
+                    class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">AXIA GPIO PORT (1-8)</label>
+                  <input type="number" id="dev-gpio-port" value="1" required min="1" max="16"
+                    class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">POLARITY</label>
+                  <select id="dev-active-low" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500">
+                    <option value="true">ACTIVE LOW (SINK GND)</option>
+                    <option value="false">ACTIVE HIGH (+5V)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="border-t border-zinc-800 pt-2.5">
+                <div class="text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-2">LITT SEGMENT TO AXIA GPO PIN (1-5)</div>
+                <div class="grid grid-cols-5 gap-1.5 font-mono-tech text-center">
+                  <div>
+                    <span class="block text-[10px] text-red-400 mb-1">RED</span>
+                    <input type="number" id="pin-red" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                  </div>
+                  <div>
+                    <span class="block text-[10px] text-amber-400 mb-1">YEL</span>
+                    <input type="number" id="pin-yellow" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                  </div>
+                  <div>
+                    <span class="block text-[10px] text-emerald-400 mb-1">GRN</span>
+                    <input type="number" id="pin-green" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                  </div>
+                  <div>
+                    <span class="block text-[10px] text-sky-400 mb-1">BLU</span>
+                    <input type="number" id="pin-blue" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                  </div>
+                  <div>
+                    <span class="block text-[10px] text-zinc-200 mb-1">WHT</span>
+                    <input type="number" id="pin-white" value="5" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                  </div>
+                </div>
+              </div>
+
+              <button type="submit" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-black font-extrabold tracking-widest uppercase transition">
+                SAVE &amp; CONNECT DEVICE
+              </button>
+            </form>
           </div>
-          <form id="add-device-form" onsubmit="handleAddDevice(event)" class="p-3.5 space-y-3 text-xs">
-            <div>
-              <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">TOWER / STUDIO LABEL</label>
-              <input type="text" id="dev-name" required placeholder="e.g. STUDIO A LITT"
-                class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech uppercase focus:outline-none focus:border-emerald-500" />
-            </div>
 
-            <div class="grid grid-cols-3 gap-2">
-              <div class="col-span-2">
-                <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">AXIA NODE IP ADDRESS</label>
-                <input type="text" id="dev-host" required placeholder="192.168.1.100"
-                  class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
-              </div>
-              <div>
-                <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">LWRP PORT</label>
-                <input type="number" id="dev-port" value="93" required min="1" max="65535"
-                  class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
-              </div>
+          <!-- Segment Label & Flash Pattern Generator -->
+          <div class="studio-panel flex flex-col">
+            <div class="studio-header-bar px-3 py-2 text-zinc-300 flex justify-between items-center">
+              <span>SEGMENT LABEL &amp; FLASH PATTERN GENERATOR</span>
+              <span class="text-amber-400 font-mono-tech">CONFIG</span>
             </div>
-
-            <div class="grid grid-cols-2 gap-2">
+            <div class="p-3.5 space-y-3 text-xs">
               <div>
-                <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">AXIA GPIO PORT (1-8)</label>
-                <input type="number" id="dev-gpio-port" value="1" required min="1" max="16"
-                  class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
-              </div>
-              <div>
-                <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">POLARITY</label>
-                <select id="dev-active-low" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500">
-                  <option value="true">ACTIVE LOW (SINK GND)</option>
-                  <option value="false">ACTIVE HIGH (+5V)</option>
+                <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">TARGET TOWER</label>
+                <select id="custom-device-select" onchange="loadSegmentConfigIntoForm()" class="w-full bg-black border border-zinc-700 text-zinc-200 font-mono-tech px-2.5 py-2 text-xs focus:outline-none focus:border-amber-500">
+                  <option value="">SELECT TOWER...</option>
                 </select>
               </div>
-            </div>
 
-            <div class="border-t border-zinc-800 pt-2.5">
-              <div class="text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-2">LITT SEGMENT TO AXIA GPO PIN (1-5)</div>
-              <div class="grid grid-cols-5 gap-1.5 font-mono-tech text-center">
+              <div class="grid grid-cols-2 gap-2">
                 <div>
-                  <span class="block text-[10px] text-red-400 mb-1">RED</span>
-                  <input type="number" id="pin-red" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                  <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">SEGMENT</label>
+                  <select id="custom-seg-select" onchange="loadSegmentConfigIntoForm()" class="w-full bg-black border border-zinc-700 text-zinc-200 font-mono-tech px-2.5 py-2 text-xs uppercase focus:outline-none focus:border-amber-500">
+                    <option value="red">RED SEGMENT</option>
+                    <option value="yellow">YELLOW SEGMENT</option>
+                    <option value="green">GREEN SEGMENT</option>
+                    <option value="blue">BLUE SEGMENT</option>
+                    <option value="white">WHITE SEGMENT</option>
+                  </select>
                 </div>
                 <div>
-                  <span class="block text-[10px] text-amber-400 mb-1">YEL</span>
-                  <input type="number" id="pin-yellow" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-                </div>
-                <div>
-                  <span class="block text-[10px] text-emerald-400 mb-1">GRN</span>
-                  <input type="number" id="pin-green" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-                </div>
-                <div>
-                  <span class="block text-[10px] text-sky-400 mb-1">BLU</span>
-                  <input type="number" id="pin-blue" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-                </div>
-                <div>
-                  <span class="block text-[10px] text-zinc-200 mb-1">WHT</span>
-                  <input type="number" id="pin-white" value="5" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                  <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">SEGMENT STATUS LABEL</label>
+                  <input type="text" id="custom-seg-label" maxlength="14" placeholder="e.g. ON AIR"
+                    class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech uppercase focus:outline-none focus:border-amber-500" />
                 </div>
               </div>
-            </div>
 
-            <button type="submit" class="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-black font-extrabold tracking-widest uppercase transition">
-              SAVE &amp; CONNECT DEVICE
-            </button>
-          </form>
+              <div>
+                <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">FLASH PATTERN</label>
+                <select id="custom-mode-select" class="w-full bg-black border border-zinc-700 text-zinc-200 font-mono-tech px-2.5 py-2 text-xs uppercase focus:outline-none focus:border-amber-500">
+                  <option value="off">OFF (IDLE)</option>
+                  <option value="solid">SOLID ON</option>
+                  <option value="flash_slow">SLOW FLASH (600MS)</option>
+                  <option value="flash">FAST FLASH (250MS)</option>
+                  <option value="pulse_sequence">DOUBLE STROBE</option>
+                </select>
+              </div>
+
+              <button onclick="applySegmentConfig()" class="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-black font-extrabold tracking-widest uppercase transition">
+                ASSIGN LABEL &amp; PATTERN
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="xl:col-span-7 studio-panel flex flex-col">
@@ -847,13 +818,12 @@ STUDIO_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-    </div>
   </div>
 
   <!-- BOTTOM STUDIO STATUS BAR -->
   <footer class="bg-black border-t border-[#262626] px-3 py-1 flex flex-wrap items-center justify-between text-[11px] font-mono-tech text-zinc-400">
     <div class="flex items-center gap-3">
-      <span class="font-extrabold text-zinc-100 tracking-widest">LIGHTHOUSE</span>
+      <span class="font-extrabold text-zinc-100 tracking-widest">LIGHTHOUSE | AUDACY - HARTFORD | WINDSOR, CT STUDIOS</span>
       <span class="text-zinc-600">|</span>
       <span id="footer-mode-label" class="uppercase">SIGNAL MONITOR</span>
     </div>
@@ -872,14 +842,21 @@ STUDIO_HTML = """<!DOCTYPE html>
     let socket = null;
 
     const SEGMENT_ORDER = ['red', 'yellow', 'green', 'blue', 'white'];
-    const PRESET_BUTTONS = [
-      { id: 'on_air', label: 'ON AIR', style: 'border-red-900 text-red-400 hover:bg-red-950/60' },
-      { id: 'mic_hot_standby', label: 'HOT MIC', style: 'border-amber-900 text-amber-400 hover:bg-amber-950/60' },
-      { id: 'phone_ringing', label: 'PHONE', style: 'border-emerald-900 text-emerald-400 hover:bg-emerald-950/60' },
-      { id: 'doorbell', label: 'DOOR', style: 'border-zinc-700 text-zinc-200 hover:bg-zinc-800' },
-      { id: 'eas_emergency', label: 'EAS / ALERT', style: 'border-red-700 text-red-300 hover:bg-red-900/50' },
-      { id: 'off', label: 'OFF', style: 'border-zinc-800 text-zinc-400 hover:bg-zinc-900' },
-    ];
+    const DEFAULT_SEGMENT_LABELS = {
+      red: 'ON AIR',
+      yellow: 'HOT MIC',
+      green: 'PHONE',
+      blue: 'CODEC',
+      white: 'DOOR'
+    };
+
+    const PATTERN_PRESET_MAP = {
+      off: { mode: 'off' },
+      solid: { mode: 'solid' },
+      flash_slow: { mode: 'flash', on_ms: 600, off_ms: 600 },
+      flash: { mode: 'flash', on_ms: 250, off_ms: 250 },
+      pulse_sequence: { mode: 'pulse_sequence', sequence_ms: [150, 100, 150, 100, 500, 1000] }
+    };
 
     function showToast(msg) {
       const el = document.getElementById('footer-toast');
@@ -889,53 +866,17 @@ STUDIO_HTML = """<!DOCTYPE html>
       el._timer = setTimeout(() => el.classList.add('hidden'), 3200);
     }
 
-    function buildClockRing() {
-      const svg = document.getElementById('clock-ring');
-      let dots = '';
-      for (let i = 0; i < 60; i++) {
-        const angle = (i * 6 - 90) * (Math.PI / 180);
-        const r = 116;
-        const cx = 130 + r * Math.cos(angle);
-        const cy = 130 + r * Math.sin(angle);
-        const isHour = i % 5 === 0;
-        const radius = isHour ? 3.5 : 1.6;
-        dots += `<circle id="sec-dot-${i}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${radius}" fill="${isHour ? '#7f1d1d' : '#27272a'}" />`;
-      }
-      svg.innerHTML = dots;
-    }
-
-    function updateStudioClock() {
-      const now = new Date();
-      const hh = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      const ss = String(now.getSeconds()).padStart(2, '0');
-
-      document.getElementById('clock-hm').textContent = `${hh}:${mm}`;
-      document.getElementById('clock-sec').textContent = ss;
-
-      const days = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
-      const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-      document.getElementById('clock-date').textContent =
-        `${days[now.getDay()]} ${String(now.getDate()).padStart(2, '0')} ${months[now.getMonth()]} ${now.getFullYear()}`;
-
-      const curSec = now.getSeconds();
-      for (let i = 0; i < 60; i++) {
-        const dot = document.getElementById(`sec-dot-${i}`);
-        if (!dot) continue;
-        const isHour = i % 5 === 0;
-        if (i <= curSec) {
-          dot.setAttribute('fill', '#ff1a1a');
-        } else {
-          dot.setAttribute('fill', isHour ? '#7f1d1d' : '#27272a');
-        }
-      }
-
-      const remSec = 3599 - (now.getMinutes() * 60 + now.getSeconds());
-      const cMin = String(Math.floor(remSec / 60)).padStart(2, '0');
-      const cSec = String(remSec % 60).padStart(2, '0');
-      const nextHour = String((now.getHours() + 1) % 24).padStart(2, '0');
-      document.getElementById('toh-countdown').textContent = `-${cMin}:${cSec}`;
-      document.getElementById('toh-target').textContent = `TO ${nextHour}:00:00`;
+    function getStatusBadgeClass(seg, isOn) {
+      const base = 'py-1.5 px-1.5 text-[10px] font-mono-tech font-bold uppercase border text-center truncate transition-colors';
+      if (!isOn) return `${base} bg-black/80 border-zinc-800 text-zinc-500`;
+      const activeStyles = {
+        red: 'bg-red-950/90 border-red-500 text-red-200 shadow-[0_0_8px_rgba(239,68,68,0.4)]',
+        yellow: 'bg-amber-950/90 border-amber-400 text-amber-200 shadow-[0_0_8px_rgba(245,158,11,0.4)]',
+        green: 'bg-emerald-950/90 border-emerald-400 text-emerald-200 shadow-[0_0_8px_rgba(16,185,129,0.4)]',
+        blue: 'bg-sky-950/90 border-sky-400 text-sky-200 shadow-[0_0_8px_rgba(56,189,248,0.4)]',
+        white: 'bg-zinc-200 border-white text-black shadow-[0_0_8px_rgba(255,255,255,0.4)]'
+      };
+      return `${base} ${activeStyles[seg] || activeStyles.white}`;
     }
 
     function switchView(view) {
@@ -965,38 +906,24 @@ STUDIO_HTML = """<!DOCTYPE html>
     }
 
     function updateTopBanners() {
-      const anyRedOn = devices.some(d => d.segment_states && d.segment_states.red);
-      const activeAlerts = devices.filter(d => d.current_alert && d.current_alert !== 'off');
       const onlineCount = devices.filter(d => d.connected).length;
-
-      const onAirBanner = document.getElementById('banner-on-air');
-      const onAirText = document.getElementById('banner-on-air-text');
-      if (anyRedOn) {
-        onAirBanner.style.backgroundColor = '#2b0606';
-        onAirBanner.style.borderColor = '#dc2626';
-        onAirText.className = 'text-3xl sm:text-4xl font-extrabold tracking-widest text-red-500 drop-shadow-[0_0_12px_rgba(239,68,68,0.8)]';
-      } else {
-        onAirBanner.style.backgroundColor = '#0d0d0d';
-        onAirBanner.style.borderColor = '#262626';
-        onAirText.className = 'text-3xl sm:text-4xl font-extrabold tracking-widest text-[#27272a]';
-      }
-
-      const alertBanner = document.getElementById('banner-alert');
-      const alertText = document.getElementById('banner-alert-text');
-      if (activeAlerts.length > 0) {
-        alertBanner.style.backgroundColor = '#1c1504';
-        alertBanner.style.borderColor = '#d97706';
-        alertText.textContent = activeAlerts[0].current_alert.replace('_', ' ').toUpperCase();
-        alertText.className = 'text-2xl sm:text-3xl font-extrabold tracking-widest text-amber-400';
-      } else {
-        alertBanner.style.backgroundColor = '#0d0d0d';
-        alertBanner.style.borderColor = '#262626';
-        alertText.textContent = 'STANDBY';
-        alertText.className = 'text-2xl sm:text-3xl font-extrabold tracking-widest text-[#27272a]';
-      }
-
       document.getElementById('banner-device-count').textContent = `${devices.length} TOWER${devices.length === 1 ? '' : 'S'}`;
       document.getElementById('stat-online-count').textContent = `${onlineCount} / ${devices.length}`;
+    }
+
+    function loadSegmentConfigIntoForm() {
+      const devId = document.getElementById('custom-device-select').value;
+      const seg = document.getElementById('custom-seg-select').value;
+      const dev = devices.find(d => d.id === devId);
+      if (!dev) return;
+
+      const labels = dev.segment_labels || DEFAULT_SEGMENT_LABELS;
+      document.getElementById('custom-seg-label').value = labels[seg] || seg.toUpperCase();
+
+      const pat = (dev.patterns && dev.patterns[seg]) || { mode: 'off' };
+      let modeKey = pat.mode || 'off';
+      if (pat.mode === 'flash' && pat.on_ms >= 500) modeKey = 'flash_slow';
+      document.getElementById('custom-mode-select').value = modeKey;
     }
 
     function renderAllDevices() {
@@ -1006,7 +933,12 @@ STUDIO_HTML = """<!DOCTYPE html>
       const prevVal = sel.value;
       sel.innerHTML = '<option value="">SELECT TOWER...</option>' +
         devices.map(d => `<option value="${d.id}">${d.name}</option>`).join('');
-      if (devices.some(d => d.id === prevVal)) sel.value = prevVal;
+      if (devices.some(d => d.id === prevVal)) {
+        sel.value = prevVal;
+      } else if (devices.length > 0 && !prevVal) {
+        sel.value = devices[0].id;
+        loadSegmentConfigIntoForm();
+      }
 
       const grid = document.getElementById('devices-grid');
       if (devices.length === 0) {
@@ -1021,6 +953,7 @@ STUDIO_HTML = """<!DOCTYPE html>
       } else {
         grid.innerHTML = devices.map(dev => {
           const isOnline = dev.connected;
+          const labels = dev.segment_labels || DEFAULT_SEGMENT_LABELS;
           const headerClass = isOnline
             ? 'bg-[#18181b] border-b border-[#262626] text-zinc-200'
             : 'bg-[#dc2626] border-b border-red-500 text-white';
@@ -1029,25 +962,24 @@ STUDIO_HTML = """<!DOCTYPE html>
           const segmentsHtml = SEGMENT_ORDER.map(seg => {
             const isOn = Boolean(dev.segment_states && dev.segment_states[seg]);
             const pinNum = dev.segment_pin_map ? dev.segment_pin_map[seg] : '?';
+            const segLabel = labels[seg] || seg.toUpperCase();
             const stateClass = isOn ? `seg-${seg}-on` : `seg-${seg}-off`;
             return `
               <div id="seg-${dev.id}-${seg}"
-                   class="litt-segment ${stateClass} w-24 h-8 border rounded-[2px] flex items-center justify-between px-2">
-                <span class="text-[9px] font-mono-tech font-extrabold uppercase ${isOn ? 'text-black/80' : 'text-white/25'}">${seg}</span>
-                <span class="text-[9px] font-mono-tech font-bold ${isOn ? 'text-black/70' : 'text-white/20'}">P${pinNum}</span>
+                   class="litt-segment ${stateClass} w-28 h-8 border rounded-[2px] flex items-center justify-between px-2 gap-1">
+                <span class="text-[9px] font-mono-tech font-extrabold uppercase truncate ${isOn ? 'text-black/85' : 'text-white/30'}">${segLabel}</span>
+                <span class="text-[9px] font-mono-tech font-bold shrink-0 ${isOn ? 'text-black/70' : 'text-white/20'}">P${pinNum}</span>
               </div>
             `;
           }).join('');
 
-          const presetBtnsHtml = PRESET_BUTTONS.map(p => {
-            const active = dev.current_alert === p.id;
+          const statusBadgesHtml = SEGMENT_ORDER.map(seg => {
+            const isOn = Boolean(dev.segment_states && dev.segment_states[seg]);
+            const segLabel = labels[seg] || seg.toUpperCase();
             return `
-              <button onclick="triggerDevicePreset('${dev.id}', '${p.id}')"
-                class="py-1.5 px-1.5 text-[10px] font-mono-tech font-bold uppercase border transition ${
-                  active ? 'bg-zinc-200 text-black border-white' : `bg-black/80 ${p.style}`
-                }">
-                ${p.label}
-              </button>
+              <div id="status-badge-${dev.id}-${seg}" class="${getStatusBadgeClass(seg, isOn)}">
+                ${segLabel}
+              </div>
             `;
           }).join('');
 
@@ -1059,12 +991,12 @@ STUDIO_HTML = """<!DOCTYPE html>
               </div>
 
               <div class="relative flex-1 flex flex-col items-center justify-center py-4 px-3 bg-gradient-to-b from-[#0a0a0a] to-[#111113]">
-                <div class="w-24 h-2.5 bg-zinc-800 border border-zinc-700 rounded-t-sm mb-0.5"></div>
+                <div class="w-28 h-2.5 bg-zinc-800 border border-zinc-700 rounded-t-sm mb-0.5"></div>
                 <div class="flex flex-col gap-1">
                   ${segmentsHtml}
                 </div>
-                <div class="w-12 h-4 bg-zinc-800 border-x border-zinc-700 mt-0.5"></div>
-                <div class="w-20 h-2 bg-zinc-700 rounded-b-sm"></div>
+                <div class="w-14 h-4 bg-zinc-800 border-x border-zinc-700 mt-0.5"></div>
+                <div class="w-24 h-2 bg-zinc-700 rounded-b-sm"></div>
 
                 ${!isOnline ? `
                   <div class="absolute inset-0 bg-black/55 flex items-center justify-center pointer-events-none">
@@ -1075,13 +1007,14 @@ STUDIO_HTML = """<!DOCTYPE html>
                 ` : ''}
               </div>
 
+              <!-- Read-Only Segment Status Readout -->
               <div class="border-t border-[#262626] p-2 bg-black">
                 <div class="flex items-center justify-between text-[10px] font-mono-tech text-zinc-500 mb-2">
                   <span>${dev.host}:${dev.port}</span>
-                  <span class="text-zinc-300 uppercase">MODE: ${dev.current_alert}</span>
+                  <span class="text-zinc-300 uppercase">STATE: ${dev.current_alert}</span>
                 </div>
                 <div class="grid grid-cols-3 gap-1">
-                  ${presetBtnsHtml}
+                  ${statusBadgesHtml}
                 </div>
               </div>
             </div>
@@ -1135,8 +1068,13 @@ STUDIO_HTML = """<!DOCTYPE html>
         el.classList.add(isOn ? `seg-${seg}-on` : `seg-${seg}-off`);
 
         const spans = el.querySelectorAll('span');
-        if (spans[0]) spans[0].className = `text-[9px] font-mono-tech font-extrabold uppercase ${isOn ? 'text-black/80' : 'text-white/25'}`;
-        if (spans[1]) spans[1].className = `text-[9px] font-mono-tech font-bold ${isOn ? 'text-black/70' : 'text-white/20'}`;
+        if (spans[0]) spans[0].className = `text-[9px] font-mono-tech font-extrabold uppercase truncate ${isOn ? 'text-black/85' : 'text-white/30'}`;
+        if (spans[1]) spans[1].className = `text-[9px] font-mono-tech font-bold shrink-0 ${isOn ? 'text-black/70' : 'text-white/20'}`;
+
+        const badgeEl = document.getElementById(`status-badge-${deviceId}-${seg}`);
+        if (badgeEl) {
+          badgeEl.className = getStatusBadgeClass(seg, isOn);
+        }
       });
 
       updateTopBanners();
@@ -1149,7 +1087,7 @@ STUDIO_HTML = """<!DOCTYPE html>
       socket.onopen = () => {
         const badge = document.getElementById('ws-badge');
         badge.textContent = 'WS LINK';
-        badge.className = 'px-1.5 py-0.5 bg-zinc-900 border border-zinc-800 text-emerald-400';
+        badge.className = 'text-emerald-400';
       };
 
       socket.onmessage = (event) => {
@@ -1170,41 +1108,52 @@ STUDIO_HTML = """<!DOCTYPE html>
       socket.onclose = () => {
         const badge = document.getElementById('ws-badge');
         badge.textContent = 'RECONNECTING';
-        badge.className = 'px-1.5 py-0.5 bg-red-950 border border-red-800 text-red-400';
+        badge.className = 'text-red-400';
         setTimeout(connectWebSocket, 2000);
       };
     }
 
-    async function triggerDevicePreset(deviceId, alertName) {
-      await fetch(`/api/devices/${deviceId}/alert/${alertName}`, { method: 'POST' });
-    }
-
-    async function broadcastPreset(alertName) {
-      await fetch(`/api/broadcast/${alertName}`, { method: 'POST' });
-      showToast(`BROADCASTED: ${alertName.toUpperCase()}`);
-    }
-
-    async function applySingleSegmentOverride() {
+    async function applySegmentConfig() {
       const devId = document.getElementById('custom-device-select').value;
       const seg = document.getElementById('custom-seg-select').value;
-      const mode = document.getElementById('custom-mode-select').value;
+      const modeKey = document.getElementById('custom-mode-select').value;
+      const customLabel = document.getElementById('custom-seg-label').value.trim().toUpperCase();
+
       if (!devId) {
         showToast('SELECT A TARGET TOWER FIRST');
         return;
       }
-      const pattern = { mode };
-      if (mode === 'flash') { pattern.on_ms = 250; pattern.off_ms = 250; }
-      if (mode === 'pulse_sequence') { pattern.sequence_ms = [120, 100, 120, 650]; }
+      const dev = devices.find(d => d.id === devId);
+      if (!dev) return;
+
+      if (customLabel) {
+        await fetch(`/api/devices/${devId}/labels`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ segment_labels: { [seg]: customLabel } })
+        });
+      }
+
+      const nextPatterns = { ...(dev.patterns || {}) };
+      nextPatterns[seg] = PATTERN_PRESET_MAP[modeKey] || { mode: 'off' };
+
+      const activeSegs = SEGMENT_ORDER.filter(s => nextPatterns[s] && nextPatterns[s].mode !== 'off');
+      const updatedLabels = { ...(dev.segment_labels || DEFAULT_SEGMENT_LABELS) };
+      if (customLabel) updatedLabels[seg] = customLabel;
+
+      const alertLabel = activeSegs.length === 0
+        ? 'off'
+        : activeSegs.map(s => updatedLabels[s]).join(' + ');
 
       await fetch(`/api/devices/${devId}/alert`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          alert_name: `${seg}_${mode}`,
-          segments: { [seg]: pattern }
+          alert_name: alertLabel,
+          segments: nextPatterns
         })
       });
-      showToast(`APPLIED ${seg.toUpperCase()} -> ${mode.toUpperCase()}`);
+      showToast(`UPDATED ${dev.name} [${seg.toUpperCase()} -> ${updatedLabels[seg]}]`);
     }
 
     async function handleAddDevice(e) {
@@ -1251,9 +1200,6 @@ STUDIO_HTML = """<!DOCTYPE html>
       }
     }
 
-    buildClockRing();
-    updateStudioClock();
-    setInterval(updateStudioClock, 250);
     connectWebSocket();
   </script>
 </body>
