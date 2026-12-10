@@ -1,0 +1,23 @@
+version: "3.8"
+
+services:
+  lighthouse:
+    build: .
+    container_name: lighthouse-litt-controller
+    restart: unless-stopped
+    ports:
+      - "8180:8180"
+    volumes:
+      - lighthouse_data:/data
+    environment:
+      - DATA_DIR=/data
+      - PORT=8180
+      # Optional: Pre-seed an initial Studio A device on first boot
+      # - AXIA_NAME=STUDIO A LITT
+      # - AXIA_HOST=192.168.1.100
+      # - AXIA_PORT=93
+      # - AXIA_GPIO_PORT=1
+      # - ACTIVE_LOW=true
+
+volumes:
+  lighthouse_data:
