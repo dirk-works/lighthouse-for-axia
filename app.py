@@ -102,6 +102,15 @@ class DeviceCreateRequest(BaseModel):
 
 class SegmentLabelsUpdateRequest(BaseModel):
     segment_labels: Dict[str, str]
+
+
+# ---------------------------------------------------------------------------
+# Built-in Broadcast Alert Presets
+# ---------------------------------------------------------------------------
+ALERT_PRESETS: Dict[str, Dict[str, SegmentPattern]] = {
+    "off": {},
+    "on_air": {
+        "red": SegmentPattern(mode="solid"),
     },
     "mic_hot_standby": {
         "red": SegmentPattern(mode="flash", on_ms=600, off_ms=600),
