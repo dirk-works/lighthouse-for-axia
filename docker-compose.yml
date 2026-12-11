@@ -12,11 +12,6 @@ services:
     environment:
       - DATA_DIR=/data
       - PORT=8180
-      - AXIA_NAME=STUDIO A LITT
-      - AXIA_HOST=172.26.172.26
-      - AXIA_PORT=93
-      - AXIA_GPIO_PORT=1
-      - ACTIVE_LOW=true
 
 volumes:
   lighthouse_data:

@@ -378,7 +378,7 @@ class LighthouseRegistry:
             except Exception as e:
                 logger.error(f"Failed to read {CONFIG_FILE}: {e}")
 
-        env_host = os.getenv("AXIA_HOST", "172.26.172.26")
+        env_host = os.getenv("AXIA_HOST", "").strip()
         if env_host:
             initial = DeviceConfig(
                 id="studio-a",
@@ -711,7 +711,7 @@ STUDIO_HTML = """<!DOCTYPE html>
               <div class="grid grid-cols-3 gap-2">
                 <div class="col-span-2">
                   <label class="block text-[10px] font-bold tracking-widest text-zinc-400 uppercase mb-1">AXIA NODE IP ADDRESS</label>
-                  <input type="text" id="dev-host" required value="172.26.172.26" placeholder="172.26.172.26"
+                  <input type="text" id="dev-host" required placeholder="e.g. 10.10.50.25"
                     class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
                 </div>
                 <div>
