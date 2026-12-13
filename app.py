@@ -710,6 +710,9 @@ class DeviceManager:
         self.silence_workers: Dict[str, LivewireSilenceWorker] = {}
         self.silence_since: Dict[str, Optional[float]] = {}
         self.silence_tripped: Dict[str, bool] = {}
+        self.delay_last_raw: Dict[str, bool] = {}
+        self.delay_transition_ts: Dict[str, float] = {}
+        self.delay_output_state: Dict[str, bool] = {}
         self._flow_eval_task: Optional[asyncio.Task] = None
         self._last_device_signature: Dict[str, str] = {}
 
@@ -854,6 +857,22 @@ class DeviceManager:
             return self.silence_tripped.get(node.id, False)
         return False
 
+    def _eval_boolean_statement(self, expr: str, inputs: List[bool]) -> bool:
+        try:
+            parsed = (expr or "IN1").upper()
+            for idx in range(max(len(inputs), 8), 0, -1):
+                val = "True" if (idx <= len(inputs) and inputs[idx - 1]) else "False"
+                parsed = re.sub(rf"\bIN{idx}\b", val, parsed)
+            parsed = re.sub(r"\bAND\b", " and ", parsed)
+            parsed = re.sub(r"\bOR\b", " or ", parsed)
+            parsed = re.sub(r"\bNOT\b", " not ", parsed)
+            parsed = re.sub(r"\bXOR\b", " != ", parsed)
+            if not re.fullmatch(r"[TrueFalsandornt!=()\s]+", parsed):
+                return bool(inputs[0]) if inputs else False
+            return bool(eval(parsed, {"__builtins__": None}, {}))
+        except Exception:
+            return bool(inputs[0]) if inputs else False
+
     async def _evaluate_all_flows(self):
         desired_litt: Dict[str, Dict[str, SegmentPattern]] = {d_id: {} for d_id in self.drivers}
         desired_bpl: Dict[str, str] = {}
@@ -881,6 +900,43 @@ class DeviceManager:
                     ]
                     if n.kind == "output":
                         states[n.id] = any(inc_vals)
+                    elif n.kind == "translator":
+                        if not inc_vals:
+                            states[n.id] = False
+                            continue
+                        cfg = n.config or {}
+                        t_mode = cfg.get("tr_mode", "statement")
+                        if t_mode in ("direct", "rising_edge"):
+                            states[n.id] = inc_vals[0]
+                        elif t_mode in ("invert", "falling_edge"):
+                            states[n.id] = not inc_vals[0]
+                        else:
+                            states[n.id] = self._eval_boolean_statement(cfg.get("tr_expr", "IN1"), inc_vals)
+                    elif n.kind == "delay":
+                        raw_in = any(inc_vals)
+                        cfg = n.config or {}
+                        d_mode = cfg.get("delay_mode", "delay_on")
+                        on_sec = float(cfg.get("delay_on_sec", 0.0))
+                        off_sec = float(cfg.get("delay_off_sec", 0.0))
+                        now = time.monotonic()
+                        prev_raw = self.delay_last_raw.get(n.id)
+                        if prev_raw is None:
+                            self.delay_last_raw[n.id] = raw_in
+                            self.delay_output_state[n.id] = raw_in
+                        elif prev_raw != raw_in:
+                            self.delay_last_raw[n.id] = raw_in
+                            self.delay_transition_ts[n.id] = now
+
+                        elapsed = now - self.delay_transition_ts.get(n.id, now)
+                        if raw_in:
+                            req = on_sec if d_mode in ("delay_on", "delay_both") else 0.0
+                            if elapsed >= req:
+                                self.delay_output_state[n.id] = True
+                        else:
+                            req = off_sec if d_mode in ("delay_off", "delay_both") else 0.0
+                            if elapsed >= req:
+                                self.delay_output_state[n.id] = False
+                        states[n.id] = self.delay_output_state.get(n.id, False)
                     elif n.kind == "gate":
                         if not inc_vals:
                             states[n.id] = False
@@ -1119,6 +1175,7 @@ HTML_UI = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LIGHTHOUSE — Axia LWRP, Telos VX &amp; On-Air Controller</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2309090b' stroke='%2327272a'/%3E%3Crect x='11.5' y='3.5' width='9' height='2' rx='1' fill='%23a1a1aa'/%3E%3Crect x='11.5' y='6' width='9' height='3.4' rx='0.6' fill='%23ef4444'/%3E%3Crect x='11.5' y='10' width='9' height='3.4' rx='0.6' fill='%23eab308'/%3E%3Crect x='11.5' y='14' width='9' height='3.4' rx='0.6' fill='%2322c55e'/%3E%3Crect x='11.5' y='18' width='9' height='3.4' rx='0.6' fill='%233b82f6'/%3E%3Crect x='11.5' y='22' width='9' height='6.5' rx='1' fill='%2371717a'/%3E%3Cline x1='6' y1='7.7' x2='9' y2='7.7' stroke='%23ef4444' stroke-width='1.5' stroke-linecap='round'/%3E%3Cline x1='23' y1='7.7' x2='26' y2='7.7' stroke='%23ef4444' stroke-width='1.5' stroke-linecap='round'/%3E%3Cline x1='6' y1='15.7' x2='9' y2='15.7' stroke='%2322c55e' stroke-width='1.5' stroke-linecap='round'/%3E%3Cline x1='23' y1='15.7' x2='26' y2='15.7' stroke='%2322c55e' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E" />
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -1283,9 +1340,23 @@ HTML_UI = """<!DOCTYPE html>
   <header class="border-b border-zinc-800 bg-zinc-950/90 backdrop-blur sticky top-0 z-30">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
       <div class="flex items-center gap-3">
-        <div class="w-9 h-9 rounded-lg bg-emerald-500/10 border border-emerald-500/40 flex items-center justify-center">
-          <svg class="w-5 h-5 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41M12 7a5 5 0 100 10 5 5 0 000-10z"/>
+        <div class="w-9 h-9 rounded-lg bg-zinc-900 border border-zinc-700/80 flex items-center justify-center shadow-inner">
+          <svg class="w-6 h-6" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <!-- Subtle Beacon Rays -->
+            <line x1="5" y1="7.5" x2="8.5" y2="7.5" stroke="#ef4444" stroke-width="1.6" stroke-linecap="round"/>
+            <line x1="23.5" y1="7.5" x2="27" y2="7.5" stroke="#ef4444" stroke-width="1.6" stroke-linecap="round"/>
+            <line x1="5" y1="15.5" x2="8.5" y2="15.5" stroke="#22c55e" stroke-width="1.6" stroke-linecap="round"/>
+            <line x1="23.5" y1="15.5" x2="27" y2="15.5" stroke="#22c55e" stroke-width="1.6" stroke-linecap="round"/>
+            <!-- Top Aluminum Cap -->
+            <rect x="11" y="3" width="10" height="2" rx="1" fill="#a1a1aa"/>
+            <!-- 4 Illuminated Litt Segments (Red, Yellow, Green, Blue) -->
+            <rect x="11" y="5.7" width="10" height="3.3" rx="0.6" fill="#ef4444"/>
+            <rect x="11" y="9.7" width="10" height="3.3" rx="0.6" fill="#eab308"/>
+            <rect x="11" y="13.7" width="10" height="3.3" rx="0.6" fill="#22c55e"/>
+            <rect x="11" y="17.7" width="10" height="3.3" rx="0.6" fill="#3b82f6"/>
+            <!-- Brushed Aluminum Base & Groove -->
+            <rect x="11" y="21.8" width="10" height="7" rx="1" fill="#71717a"/>
+            <rect x="15" y="25.5" width="2" height="3.3" rx="0.4" fill="#27272a"/>
           </svg>
         </div>
         <div>
@@ -1424,6 +1495,24 @@ HTML_UI = """<!DOCTYPE html>
                     <div class="text-[9px] text-zinc-400 truncate">AND, OR, NOT, XOR...</div>
                   </div>
                   <span class="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0"></span>
+                </div>
+
+                <div draggable="true" ondragstart="onPaletteDragStart(event, 'translator')" onclick="addNodeAtCenter('translator')"
+                  class="p-2.5 rounded-lg bg-purple-950/40 border border-purple-700/70 hover:border-purple-400 cursor-grab transition flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-extrabold text-purple-300 text-[11px]">TRANSLATOR</div>
+                    <div class="text-[9px] text-zinc-400 truncate">Logic Statement / Mode</div>
+                  </div>
+                  <span class="w-2.5 h-2.5 rounded-full bg-purple-400 shrink-0"></span>
+                </div>
+
+                <div draggable="true" ondragstart="onPaletteDragStart(event, 'delay')" onclick="addNodeAtCenter('delay')"
+                  class="p-2.5 rounded-lg bg-cyan-950/40 border border-cyan-700/70 hover:border-cyan-400 cursor-grab transition flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-extrabold text-cyan-300 text-[11px]">DELAY</div>
+                    <div class="text-[9px] text-zinc-400 truncate">Delay On / Off Timer</div>
+                  </div>
+                  <span class="w-2.5 h-2.5 rounded-full bg-cyan-400 shrink-0"></span>
                 </div>
 
                 <div draggable="true" ondragstart="onPaletteDragStart(event, 'output')" onclick="addNodeAtCenter('output')"
@@ -1724,6 +1813,53 @@ HTML_UI = """<!DOCTYPE html>
             <select id="nm-gate-type" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-amber-300 font-bold uppercase"></select>
           </div>
           <p id="nm-gate-hint" class="text-[10px] text-zinc-400 bg-zinc-950 border border-zinc-800 p-2 rounded"></p>
+        </div>
+
+        <!-- TRANSLATOR CONFIG FIELDS -->
+        <div id="nm-translator-fields" class="hidden space-y-2.5">
+          <div>
+            <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TRANSLATION MODE</label>
+            <select id="nm-tr-mode" onchange="toggleTranslatorStatementField()" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-purple-300 font-bold uppercase">
+              <option value="statement">CUSTOM LOGIC STATEMENT (PATHFINDER STYLE)</option>
+              <option value="direct">DIRECT 1:1 (HIGH &rarr; HIGH)</option>
+              <option value="invert">INVERT POLARITY (HIGH &rarr; LOW)</option>
+              <option value="rising_edge">RISING EDGE TRIGGER (OFF &rarr; ON)</option>
+              <option value="falling_edge">FALLING EDGE TRIGGER (ON &rarr; OFF)</option>
+            </select>
+          </div>
+          <div id="nm-tr-statement-wrap" class="space-y-1.5">
+            <label class="block text-[10px] font-bold text-zinc-400 uppercase">LOGIC STATEMENT</label>
+            <input id="nm-tr-expr" type="text" placeholder="e.g., IN1 AND NOT IN2"
+              class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-purple-200 font-bold focus:outline-none focus:border-purple-500" />
+            <div class="text-[10px] text-zinc-400 bg-zinc-950 border border-zinc-800 p-2 rounded space-y-1">
+              <div>Reference wired inputs in connection order as <span class="text-purple-300 font-bold">IN1</span>, <span class="text-purple-300 font-bold">IN2</span>, <span class="text-purple-300 font-bold">IN3</span>...</div>
+              <div>Operators: <span class="text-zinc-200">AND</span>, <span class="text-zinc-200">OR</span>, <span class="text-zinc-200">NOT</span>, <span class="text-zinc-200">XOR</span>, <span class="text-zinc-200">( )</span></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- DELAY CONFIG FIELDS -->
+        <div id="nm-delay-fields" class="hidden space-y-2.5">
+          <div>
+            <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">DELAY BEHAVIOR</label>
+            <select id="nm-delay-mode" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-cyan-300 font-bold uppercase">
+              <option value="delay_on">DELAY ON (WAIT BEFORE ACTIVATING)</option>
+              <option value="delay_off">DELAY OFF / HOLD (EXTEND AFTER RELEASE)</option>
+              <option value="delay_both">DELAY ON &amp; DELAY OFF</option>
+            </select>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">DELAY ON (SECONDS)</label>
+              <input id="nm-delay-on-sec" type="number" step="0.1" min="0" max="3600" value="2.0"
+                class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" />
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">DELAY OFF (SECONDS)</label>
+              <input id="nm-delay-off-sec" type="number" step="0.1" min="0" max="3600" value="2.0"
+                class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" />
+            </div>
+          </div>
         </div>
 
         <!-- OUTPUT (ENDPOINT) CONFIG FIELDS -->
@@ -2353,17 +2489,27 @@ HTML_UI = """<!DOCTYPE html>
     function createNodeAndPromptConfig(kind, x, y) {
       const id = 'node-' + Math.random().toString(36).substring(2, 7);
       const defaultDev = devices[0] ? devices[0].id : '';
+      const titles = {
+        input: 'GPI Input',
+        gate: 'AND Gate',
+        translator: 'Logic Translator',
+        delay: 'Signal Delay',
+        output: 'Light Output'
+      };
+      const configs = {
+        input: { source_type: 'gpi', host: '', gpi_port: '1', gpi_pin: 1, active_low: true },
+        gate: { gate_type: 'gate_and' },
+        translator: { tr_mode: 'statement', tr_expr: 'IN1 AND NOT IN2' },
+        delay: { delay_mode: 'delay_on', delay_on_sec: 2.0, delay_off_sec: 2.0 },
+        output: { device_id: defaultDev, segment: 'red', pattern: 'solid', bpl_mode: 'steady_on' }
+      };
       const node = {
         id,
         kind,
-        title: kind === 'input' ? 'GPI Input' : (kind === 'gate' ? 'AND Gate' : 'Light Output'),
+        title: titles[kind] || 'Node',
         x,
         y,
-        config: kind === 'input'
-          ? { source_type: 'gpi', host: '', gpi_port: '1', gpi_pin: 1, active_low: true }
-          : (kind === 'gate'
-            ? { gate_type: 'gate_and' }
-            : { device_id: defaultDev, segment: 'red', pattern: 'solid', bpl_mode: 'steady_on' })
+        config: configs[kind] || {}
       };
       draftNodes.push(node);
       renderFlowCanvas();
@@ -2373,6 +2519,11 @@ HTML_UI = """<!DOCTYPE html>
     // -----------------------------------------------------------------------
     // Node Configuration Popup Modal
     // -----------------------------------------------------------------------
+    function toggleTranslatorStatementField() {
+      const mode = document.getElementById('nm-tr-mode').value;
+      document.getElementById('nm-tr-statement-wrap').classList.toggle('hidden', mode !== 'statement');
+    }
+
     function openNodeConfigModal(nodeId) {
       const node = draftNodes.find(n => n.id === nodeId);
       if (!node) return;
@@ -2381,6 +2532,8 @@ HTML_UI = """<!DOCTYPE html>
       document.getElementById('nm-title').value = node.title;
       document.getElementById('nm-input-fields').classList.toggle('hidden', node.kind !== 'input');
       document.getElementById('nm-gate-fields').classList.toggle('hidden', node.kind !== 'gate');
+      document.getElementById('nm-translator-fields').classList.toggle('hidden', node.kind !== 'translator');
+      document.getElementById('nm-delay-fields').classList.toggle('hidden', node.kind !== 'delay');
       document.getElementById('nm-output-fields').classList.toggle('hidden', node.kind !== 'output');
 
       if (node.kind === 'input') {
@@ -2415,6 +2568,16 @@ HTML_UI = """<!DOCTYPE html>
         gateSel.value = allEntries.some(([k]) => k === node.config.gate_type)
           ? node.config.gate_type
           : 'gate_and';
+      } else if (node.kind === 'translator') {
+        document.getElementById('node-modal-title').textContent = 'CONFIGURE LOGIC TRANSLATOR';
+        document.getElementById('nm-tr-mode').value = node.config.tr_mode || 'statement';
+        document.getElementById('nm-tr-expr').value = node.config.tr_expr || 'IN1 AND NOT IN2';
+        toggleTranslatorStatementField();
+      } else if (node.kind === 'delay') {
+        document.getElementById('node-modal-title').textContent = 'CONFIGURE SIGNAL DELAY';
+        document.getElementById('nm-delay-mode').value = node.config.delay_mode || 'delay_on';
+        document.getElementById('nm-delay-on-sec').value = node.config.delay_on_sec ?? 2.0;
+        document.getElementById('nm-delay-off-sec').value = node.config.delay_off_sec ?? 2.0;
       } else if (node.kind === 'output') {
         document.getElementById('node-modal-title').textContent = 'CONFIGURE OUTPUT (ENDPOINT)';
         const devSel = document.getElementById('nm-out-device');
@@ -2483,6 +2646,17 @@ HTML_UI = """<!DOCTYPE html>
         if (node.title === 'AND Gate') {
           node.title = ALL_GATE_DEFINITIONS[gType].label;
         }
+      } else if (node.kind === 'translator') {
+        node.config = {
+          tr_mode: document.getElementById('nm-tr-mode').value,
+          tr_expr: document.getElementById('nm-tr-expr').value.trim() || 'IN1'
+        };
+      } else if (node.kind === 'delay') {
+        node.config = {
+          delay_mode: document.getElementById('nm-delay-mode').value,
+          delay_on_sec: parseFloat(document.getElementById('nm-delay-on-sec').value) || 0,
+          delay_off_sec: parseFloat(document.getElementById('nm-delay-off-sec').value) || 0
+        };
       } else if (node.kind === 'output') {
         node.config = {
           device_id: document.getElementById('nm-out-device').value,
@@ -2639,9 +2813,17 @@ HTML_UI = """<!DOCTYPE html>
         const isInput = node.kind === 'input';
         const isOutput = node.kind === 'output';
         const isGate = node.kind === 'gate';
+        const isTranslator = node.kind === 'translator';
+        const isDelay = node.kind === 'delay';
         const headerColor = isInput
           ? 'bg-emerald-950/90 border-emerald-800 text-emerald-300'
-          : (isOutput ? 'bg-sky-950/90 border-sky-800 text-sky-300' : 'bg-amber-950/90 border-amber-800 text-amber-300');
+          : (isOutput
+            ? 'bg-sky-950/90 border-sky-800 text-sky-300'
+            : (isTranslator
+              ? 'bg-purple-950/90 border-purple-800 text-purple-300'
+              : (isDelay
+                ? 'bg-cyan-950/90 border-cyan-800 text-cyan-300'
+                : 'bg-amber-950/90 border-amber-800 text-amber-300')));
 
         let bodyContent = '';
         if (isInput) {
@@ -2659,6 +2841,20 @@ HTML_UI = """<!DOCTYPE html>
               <span class="text-[9px] text-amber-300/90 font-bold mt-0.5">${gDef.label}</span>
             </div>
           `;
+        } else if (isTranslator) {
+          const tMode = node.config.tr_mode || 'statement';
+          const summary = tMode === 'statement'
+            ? (node.config.tr_expr || 'IN1')
+            : tMode.replace('_', ' ').toUpperCase();
+          bodyContent = `<span class="truncate text-center flex-1 text-purple-300 font-bold">${summary}</span>`;
+        } else if (isDelay) {
+          const dMode = node.config.delay_mode || 'delay_on';
+          const onS = node.config.delay_on_sec ?? 2;
+          const offS = node.config.delay_off_sec ?? 2;
+          const summary = dMode === 'delay_on'
+            ? `ON +${onS}s`
+            : (dMode === 'delay_off' ? `OFF +${offS}s` : `ON +${onS}s / OFF +${offS}s`);
+          bodyContent = `<span class="truncate text-center flex-1 text-cyan-300 font-bold">${summary}</span>`;
         } else {
           const dev = devices.find(d => d.id === node.config.device_id);
           const isBpl = dev && dev.device_type === 'titus_bpl';
