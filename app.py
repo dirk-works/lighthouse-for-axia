@@ -1,7 +1,7 @@
 """
 LIGHTHOUSE — Multi-Device Broadcast Signal Controller for Axia LWRP & Telos VX
 Supports:
-- Yellowtec Litt 5-Segment Signal Towers
+- Yellowtec Litt 5-Segment Signal Towers (via NotABotYet Interface for Yellowtec Litt Signaling Device)
 - Titus Technological Laboratories BPL Series On-Air Signs via NotABotYet ON-AIR 85
 - Node-RED Style Visual Logic Flows (Inputs, Dynamic Boolean Gates, Outputs)
 """
@@ -568,6 +568,7 @@ class AxiaLittDriver:
                 "type": "segment_tick",
                 "device_id": self.config.id,
                 "segment_states": dict(self.segment_states),
+                "pin_states": dict(self.pin_states),
                 "connected": self.connected,
             })
 
@@ -579,6 +580,7 @@ class AxiaLittDriver:
                 "device_id": self.config.id,
                 "sign_active": self.sign_active,
                 "onair85_mode": self.onair85_mode,
+                "pin_states": dict(self.pin_states),
                 "connected": self.connected,
             })
 
@@ -1470,7 +1472,7 @@ HTML_UI = """<!DOCTYPE html>
 
         <!-- Main Palette (Left) + Dot-Gridded Canvas (Right) -->
         <div class="flex flex-col sm:flex-row items-stretch gap-3">
-          <!-- Left Compact 3-Node Palette -->
+          <!-- Left Compact Node Palette -->
           <div class="w-full sm:w-56 shrink-0 bg-zinc-900/90 border border-zinc-800 rounded-xl p-3.5 flex flex-col justify-between gap-4">
             <div class="space-y-3">
               <div>
@@ -1549,14 +1551,14 @@ HTML_UI = """<!DOCTYPE html>
     </section>
 
     <!-- =========================================================
-         VIEW 3: DEVICES (LIST + "+ NEW DEVICE" MODAL DIALOG)
+         VIEW 3: DEVICES (LIST + LIVE GPO PIN TELEMETRY + MODAL)
          ========================================================= -->
     <section id="view-devices" class="hidden space-y-6">
       <div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-5">
         <div class="flex items-center justify-between gap-4 pb-4 border-b border-zinc-800">
           <div>
             <h2 class="font-mono-tech font-bold text-sm text-zinc-100 uppercase tracking-wider">DEVICES</h2>
-            <p class="text-xs text-zinc-400 mt-0.5">Configured Yellowtec Litt towers and Studio On-Air Lights on your Livewire network.</p>
+            <p class="text-xs text-zinc-400 mt-0.5">Configured Yellowtec Litt towers (via NotABotYet Litt Interface) and Studio On-Air Lights with live GPIO pin status.</p>
           </div>
           <button onclick="openDeviceModal(null)" class="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-mono-tech font-extrabold text-xs tracking-wider uppercase transition shrink-0">
             + NEW DEVICE
@@ -2063,16 +2065,20 @@ HTML_UI = """<!DOCTYPE html>
           const dev = devices.find(d => d.id === msg.device_id);
           if (dev) {
             dev.segment_states = msg.segment_states;
+            if (msg.pin_states) dev.pin_states = msg.pin_states;
             dev.connected = msg.connected;
             renderDevicesMonitor();
+            renderRegisteredDevicesList();
           }
         } else if (msg.type === 'sign_tick') {
           const dev = devices.find(d => d.id === msg.device_id);
           if (dev) {
             dev.sign_active = msg.sign_active;
             dev.onair85_mode = msg.onair85_mode;
+            if (msg.pin_states) dev.pin_states = msg.pin_states;
             dev.connected = msg.connected;
             renderDevicesMonitor();
+            renderRegisteredDevicesList();
           }
         } else if (msg.type === 'flows_updated' && msg.flows) {
           flows = msg.flows;
@@ -2210,22 +2216,48 @@ HTML_UI = """<!DOCTYPE html>
 
       container.innerHTML = devices.map(dev => {
         const isBpl = dev.device_type === 'titus_bpl';
-        const mappingSummary = isBpl
-          ? `ON-AIR 85 IN1-4 &rarr; PINS ${dev.onair85_pin_map.in1},${dev.onair85_pin_map.in2},${dev.onair85_pin_map.in3},${dev.onair85_pin_map.in4} &bull; ${dev.standby_blue ? 'STANDBY BLUE' : 'DARK IDLE'}`
-          : `R:P${dev.segment_pin_map.red} Y:P${dev.segment_pin_map.yellow} G:P${dev.segment_pin_map.green} B:P${dev.segment_pin_map.blue} W:P${dev.segment_pin_map.white}`;
+        const pinStates = dev.pin_states || {};
+
+        // Build live 5-pin GPIO activity indicator strip
+        const pinBadges = [1, 2, 3, 4, 5].map(p => {
+          const isPinActive = !!(pinStates[p] || pinStates[String(p)]);
+          let roleTag = '';
+          if (isBpl && dev.onair85_pin_map) {
+            const foundIn = Object.entries(dev.onair85_pin_map).find(([, pinNum]) => Number(pinNum) === p);
+            if (foundIn) roleTag = ` (${foundIn[0].toUpperCase()})`;
+          } else if (!isBpl && dev.segment_pin_map) {
+            const foundSeg = Object.entries(dev.segment_pin_map).find(([, pinNum]) => Number(pinNum) === p);
+            if (foundSeg) roleTag = ` (${foundSeg[0].slice(0, 3).toUpperCase()})`;
+          }
+          const badgeClass = isPinActive
+            ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.45)]'
+            : 'bg-zinc-900 border-zinc-800 text-zinc-500';
+          const ledClass = isPinActive ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-700';
+
+          return `
+            <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono-tech font-bold ${badgeClass}" title="GPO Pin ${p}${roleTag}: ${isPinActive ? 'ACTIVE' : 'IDLE'}">
+              <span class="w-1.5 h-1.5 rounded-full ${ledClass}"></span>
+              P${p}${roleTag}
+            </span>
+          `;
+        }).join('');
 
         return `
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-zinc-950 border border-zinc-800 hover:border-zinc-700 rounded-lg px-4 py-3">
-            <div class="space-y-1">
-              <div class="flex items-center gap-2">
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <span class="w-2 h-2 rounded-full ${dev.connected ? 'bg-emerald-500' : 'bg-red-500'}"></span>
                 <span class="font-mono-tech font-extrabold text-sm text-zinc-100">${dev.name}</span>
                 <span class="text-[10px] font-mono-tech px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-sky-300">
-                  ${isBpl ? 'ON AIR LIGHT' : 'YELLOWTEC LITT'}
+                  ${isBpl ? 'ON AIR LIGHT' : 'YELLOWTEC LITT (NOTABOTYET INTERFACE)'}
                 </span>
               </div>
               <div class="text-[11px] font-mono-tech text-zinc-400">
-                ${dev.host}:${dev.port} &bull; LOGIC/GPIO PORT: <span class="text-zinc-200 font-bold">${dev.gpio_port}</span> &bull; ${mappingSummary}
+                ${dev.host}:${dev.port} &bull; LOGIC/GPIO PORT: <span class="text-zinc-200 font-bold">${dev.gpio_port}</span> &bull; ${dev.active_low ? 'ACTIVE LOW' : 'ACTIVE HIGH'}
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span class="text-[10px] font-mono-tech font-bold text-zinc-500 mr-1">LIVE GPO PINS:</span>
+                ${pinBadges}
               </div>
             </div>
             <div class="flex items-center gap-2 shrink-0">
