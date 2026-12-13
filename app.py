@@ -2218,8 +2218,8 @@ HTML_UI = """<!DOCTYPE html>
         const isBpl = dev.device_type === 'titus_bpl';
         const pinStates = dev.pin_states || {};
 
-        // Build live 5-pin GPIO activity indicator strip
-        const pinBadges = [1, 2, 3, 4, 5].map(p => {
+        // Build clean Axia-style 5-square GPO Output indicator strip
+        const pinSquares = [1, 2, 3, 4, 5].map(p => {
           const isPinActive = !!(pinStates[p] || pinStates[String(p)]);
           let roleTag = '';
           if (isBpl && dev.onair85_pin_map) {
@@ -2229,44 +2229,45 @@ HTML_UI = """<!DOCTYPE html>
             const foundSeg = Object.entries(dev.segment_pin_map).find(([, pinNum]) => Number(pinNum) === p);
             if (foundSeg) roleTag = ` (${foundSeg[0].slice(0, 3).toUpperCase()})`;
           }
-          const badgeClass = isPinActive
-            ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.45)]'
-            : 'bg-zinc-900 border-zinc-800 text-zinc-500';
-          const ledClass = isPinActive ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-700';
+          const squareStyle = isPinActive
+            ? 'bg-red-500 border-red-400 shadow-[0_0_8px_rgba(239,68,68,0.65)]'
+            : 'bg-[#2b0909] border-[#451212]';
 
           return `
-            <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono-tech font-bold ${badgeClass}" title="GPO Pin ${p}${roleTag}: ${isPinActive ? 'ACTIVE' : 'IDLE'}">
-              <span class="w-1.5 h-1.5 rounded-full ${ledClass}"></span>
-              P${p}${roleTag}
-            </span>
+            <span class="w-4 h-3.5 rounded-[2px] border transition-colors ${squareStyle}"
+                  title="Output ${p}${roleTag}: ${isPinActive ? 'ACTIVE' : 'IDLE'}"></span>
           `;
         }).join('');
 
         return `
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-zinc-950 border border-zinc-800 hover:border-zinc-700 rounded-lg px-4 py-3">
-            <div class="space-y-2">
+            <div class="space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="w-2 h-2 rounded-full ${dev.connected ? 'bg-emerald-500' : 'bg-red-500'}"></span>
                 <span class="font-mono-tech font-extrabold text-sm text-zinc-100">${dev.name}</span>
                 <span class="text-[10px] font-mono-tech px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-sky-300">
-                  ${isBpl ? 'ON AIR LIGHT' : 'YELLOWTEC LITT (NOTABOTYET INTERFACE)'}
+                  ${isBpl ? 'ON AIR LIGHT' : 'YELLOWTEC LITT LIGHT'}
                 </span>
               </div>
               <div class="text-[11px] font-mono-tech text-zinc-400">
                 ${dev.host}:${dev.port} &bull; LOGIC/GPIO PORT: <span class="text-zinc-200 font-bold">${dev.gpio_port}</span> &bull; ${dev.active_low ? 'ACTIVE LOW' : 'ACTIVE HIGH'}
               </div>
-              <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <span class="text-[10px] font-mono-tech font-bold text-zinc-500 mr-1">LIVE GPO PINS:</span>
-                ${pinBadges}
-              </div>
             </div>
-            <div class="flex items-center gap-2 shrink-0">
-              <button onclick="openDeviceModal('${dev.id}')" class="px-3 py-1.5 rounded bg-sky-950/70 hover:bg-sky-900 border border-sky-800 text-sky-300 font-mono-tech font-bold text-xs">
-                EDIT
-              </button>
-              <button onclick="deleteDevice('${dev.id}')" class="px-3 py-1.5 rounded bg-red-950/70 hover:bg-red-900 border border-red-800 text-red-300 font-mono-tech font-bold text-xs">
-                DELETE
-              </button>
+            <div class="flex items-center gap-4 shrink-0">
+              <div class="flex flex-col items-center gap-1">
+                <span class="text-[9px] font-mono-tech font-bold uppercase tracking-wider text-zinc-400">OUTPUTS</span>
+                <div class="flex items-center gap-1">
+                  ${pinSquares}
+                </div>
+              </div>
+              <div class="flex items-center gap-2">
+                <button onclick="openDeviceModal('${dev.id}')" class="px-3 py-1.5 rounded bg-sky-950/70 hover:bg-sky-900 border border-sky-800 text-sky-300 font-mono-tech font-bold text-xs">
+                  EDIT
+                </button>
+                <button onclick="deleteDevice('${dev.id}')" class="px-3 py-1.5 rounded bg-red-950/70 hover:bg-red-900 border border-red-800 text-red-300 font-mono-tech font-bold text-xs">
+                  DELETE
+                </button>
+              </div>
             </div>
           </div>
         `;
