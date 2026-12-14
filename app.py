@@ -3,7 +3,8 @@ LIGHTHOUSE — Multi-Device Broadcast Signal Controller for Axia LWRP & Telos VX
 Supports:
 - Yellowtec Litt 5-Segment Signal Towers (via NotABotYet Interface for Yellowtec Litt Signaling Device)
 - Titus Technological Laboratories BPL Series On-Air Signs via NotABotYet ON-AIR 85
-- Node-RED Style Visual Logic Flows (Inputs, Dynamic Boolean Gates, Outputs)
+- Axia xNodes & Consoles (Quasar / Fusion / IQx) for GPI/GPO & Livewire Audio VU/Silence Sensing
+- Node-RED Style Visual Logic Flows (Inputs, Dynamic Boolean Gates, Translator, Delay, Outputs)
 """
 
 import asyncio
@@ -17,11 +18,12 @@ import struct
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -36,6 +38,20 @@ logger = logging.getLogger("lighthouse")
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 CONFIG_FILE = DATA_DIR / "devices.json"
 FLOWS_FILE = DATA_DIR / "flows.json"
+SYSLOG_CONFIG_FILE = DATA_DIR / "syslog.json"
+
+
+def parse_logic_port_number(port_val: Union[int, str]) -> int:
+    if isinstance(port_val, int):
+        return max(1, port_val)
+    digits = "".join(ch for ch in str(port_val) if ch.isdigit())
+    return max(1, int(digits)) if digits else 1
+
+
+def lw_channel_to_multicast(channel: int) -> str:
+    ch = max(1, min(65535, int(channel)))
+    return f"239.192.{(ch >> 8) & 0xFF}.{ch & 0xFF}"
+
 
 DEFAULT_SEGMENT_MAP = {
     "red": 1,
@@ -103,15 +119,18 @@ class SegmentPattern(BaseModel):
 class DeviceConfig(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
     name: str = Field(..., min_length=1, max_length=40)
-    device_type: str = Field(default="litt", description="'litt' or 'titus_bpl' (On Air Light)")
+    device_type: str = Field(default="litt", description="'litt', 'titus_bpl' (On Air Light), or 'axia_node' (Axia xNode / Console)")
     host: str = Field(...)
     port: int = Field(default=93, ge=1, le=65535)
+    enable_gpio: bool = Field(default=True)
+    enable_audio: bool = Field(default=False)
     gpio_port: Union[int, str] = Field(default="1", description="Hardware GPIO port or console logic port assignment")
     active_low: bool = Field(default=True)
     segment_pin_map: Dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_SEGMENT_MAP))
     segment_labels: Dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_SEGMENT_LABELS))
     onair85_pin_map: Dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_ONAIR85_PIN_MAP))
     standby_blue: bool = Field(default=True)
+    lw_channel: str = Field(default="", description="Optional Livewire audio channel or multicast IP for silence sensing & VU metering")
 
 
 class DeviceCreateRequest(BaseModel):
@@ -119,12 +138,15 @@ class DeviceCreateRequest(BaseModel):
     device_type: str = Field(default="litt")
     host: str = Field(..., min_length=1)
     port: int = Field(default=93, ge=1, le=65535)
+    enable_gpio: bool = Field(default=True)
+    enable_audio: bool = Field(default=False)
     gpio_port: Union[int, str] = Field(default="1")
     active_low: bool = Field(default=True)
     segment_pin_map: Optional[Dict[str, int]] = None
     segment_labels: Optional[Dict[str, str]] = None
     onair85_pin_map: Optional[Dict[str, int]] = None
     standby_blue: bool = Field(default=True)
+    lw_channel: Optional[str] = ""
 
 
 class DeviceUpdateRequest(BaseModel):
@@ -132,12 +154,15 @@ class DeviceUpdateRequest(BaseModel):
     device_type: Optional[str] = None
     host: Optional[str] = None
     port: Optional[int] = Field(default=None, ge=1, le=65535)
+    enable_gpio: Optional[bool] = None
+    enable_audio: Optional[bool] = None
     gpio_port: Optional[Union[int, str]] = None
     active_low: Optional[bool] = None
     segment_pin_map: Optional[Dict[str, int]] = None
     segment_labels: Optional[Dict[str, str]] = None
     onair85_pin_map: Optional[Dict[str, int]] = None
     standby_blue: Optional[bool] = None
+    lw_channel: Optional[str] = None
 
 
 class FlowNodeModel(BaseModel):
@@ -166,8 +191,15 @@ class SavedFlowModel(BaseModel):
     wires: List[FlowWireModel] = Field(default_factory=list)
 
 
+class SyslogConfigModel(BaseModel):
+    enabled: bool = False
+    host: str = ""
+    port: int = Field(default=514, ge=1, le=65535)
+    facility: int = Field(default=16, ge=0, le=23)
+
+
 # ---------------------------------------------------------------------------
-# WebSocket Broadcaster
+# WebSocket Broadcast Hub
 # ---------------------------------------------------------------------------
 class ConnectionManager:
     def __init__(self):
@@ -181,17 +213,17 @@ class ConnectionManager:
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
 
-    async def broadcast(self, message: dict):
+    async def broadcast(self, payload: dict):
         if not self.active_connections:
             return
-        payload = json.dumps(message)
-        stale = []
+        message = json.dumps(payload)
+        dead = []
         for connection in self.active_connections:
             try:
-                await connection.send_text(payload)
+                await connection.send_text(message)
             except Exception:
-                stale.append(connection)
-        for conn in stale:
+                dead.append(connection)
+        for conn in dead:
             self.disconnect(conn)
 
 
@@ -199,32 +231,85 @@ ws_manager = ConnectionManager()
 
 
 # ---------------------------------------------------------------------------
-# Livewire Multicast Audio Silence Monitor, LWRP GPI & Telos VX Subscribers
+# Event Logger & UDP Syslog Forwarder
 # ---------------------------------------------------------------------------
-def parse_logic_port_number(port_val: Union[int, str]) -> int:
-    """Extracts numeric LWRP port index from '1', 'LP-1', 'GPIO-2', etc."""
-    if isinstance(port_val, int):
-        return max(1, port_val)
-    m = re.search(r"(\d+)", str(port_val))
-    return max(1, int(m.group(1))) if m else 1
+class EventLogManager:
+    def __init__(self, max_entries: int = 500):
+        self.entries: List[dict] = []
+        self.max_entries = max_entries
+        self.syslog_config = SyslogConfigModel()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def load_config(self):
+        if SYSLOG_CONFIG_FILE.exists():
+            try:
+                raw = json.loads(SYSLOG_CONFIG_FILE.read_text(encoding="utf-8"))
+                self.syslog_config = SyslogConfigModel(**raw)
+            except Exception as e:
+                logger.error(f"Failed to read {SYSLOG_CONFIG_FILE}: {e}")
+
+    def save_config(self):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        SYSLOG_CONFIG_FILE.write_text(
+            json.dumps(self.syslog_config.model_dump(), indent=2), encoding="utf-8"
+        )
+
+    def _send_syslog_udp(self, entry: dict):
+        cfg = self.syslog_config
+        if not cfg.enabled or not cfg.host.strip():
+            return
+        sev_map = {"INFO": 6, "WARN": 4, "ERROR": 3}
+        sev = sev_map.get(entry.get("level", "INFO"), 6)
+        pri = (cfg.facility * 8) + sev
+        ts = entry["ts"]
+        msg = f"<{pri}>1 {ts} lighthouse {entry['category']} - - {entry['message']}"
+        try:
+            self._sock.sendto(msg.encode("utf-8"), (cfg.host.strip(), cfg.port))
+        except Exception as e:
+            logger.debug(f"Syslog UDP send failed: {e}")
+
+    def record(self, category: str, message: str, level: str = "INFO"):
+        entry = {
+            "id": uuid.uuid4().hex[:8],
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "level": level.upper(),
+            "category": category.upper(),
+            "message": message,
+        }
+        self.entries.append(entry)
+        if len(self.entries) > self.max_entries:
+            self.entries = self.entries[-self.max_entries:]
+        self._send_syslog_udp(entry)
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(ws_manager.broadcast({"type": "log_entry", "entry": entry}))
+        except RuntimeError:
+            pass
+
+    def export_plaintext(self) -> str:
+        lines = [
+            f"{e['ts']} [{e['level']}] [{e['category']}] {e['message']}"
+            for e in self.entries
+        ]
+        return "\n".join(lines) + ("\n" if lines else "")
 
 
-def lw_channel_to_multicast(channel: int) -> str:
-    hi = (channel >> 8) & 0xFF
-    lo = channel & 0xFF
-    return f"239.192.{hi}.{lo}"
+event_logger = EventLogManager()
 
 
+# ---------------------------------------------------------------------------
+# Background Network Input Workers (Livewire Audio RTP, LWRP GPI, Telos VX)
+# ---------------------------------------------------------------------------
 class LivewireSilenceWorker:
     def __init__(self, multicast_ip: str, port: int = 5004, label: str = ""):
         self.multicast_ip = multicast_ip
         self.port = port
-        self.label = label or f"{multicast_ip}:{port}"
-        self.current_db: float = -96.0
+        self.label = label or multicast_ip
+        self.current_db: float = -60.0
         self.last_packet_ts: float = 0.0
+        self._running = False
         self._task: Optional[asyncio.Task] = None
         self._sock: Optional[socket.socket] = None
-        self._running = False
 
     def start(self):
         if self._running:
@@ -255,7 +340,7 @@ class LivewireSilenceWorker:
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
                 sock.setblocking(False)
                 self._sock = sock
-                logger.info(f"[LW-SILENCE] Joined {self.label} ({self.multicast_ip}:{self.port})")
+                logger.info(f"[LW-AUDIO] Joined {self.label} ({self.multicast_ip}:{self.port})")
 
                 while self._running:
                     data = await loop.sock_recv(sock, 2048)
@@ -280,7 +365,7 @@ class LivewireSilenceWorker:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning(f"[LW-SILENCE] {self.label} socket error: {e}")
+                logger.warning(f"[LW-AUDIO] {self.label} socket error: {e}")
                 await asyncio.sleep(3.0)
             finally:
                 if sock:
@@ -424,7 +509,7 @@ class TelosVxLwcpSubscriber:
 
 
 # ---------------------------------------------------------------------------
-# Axia LWRP Device Driver (Yellowtec Litt & On-Air Light / ON-AIR 85)
+# Axia LWRP Device Driver (Yellowtec Litt, On-Air Light & Axia xNode/Console)
 # ---------------------------------------------------------------------------
 class AxiaLittDriver:
     def __init__(self, config: DeviceConfig):
@@ -435,12 +520,14 @@ class AxiaLittDriver:
         self._reconnect_task: Optional[asyncio.Task] = None
 
         self.pin_states: Dict[int, bool] = {pin: False for pin in range(1, 6)}
+        self.gpi_states: Dict[int, bool] = {pin: False for pin in range(1, 6)}
         self.segment_states: Dict[str, bool] = {seg: False for seg in self.config.segment_pin_map}
         self.active_tasks: Dict[str, asyncio.Task] = {}
         self.current_alert: str = "off"
 
         self.onair85_mode: str = "off"
         self.sign_active: bool = False
+        self.audio_db: float = -60.0
         self.current_patterns: Dict[str, SegmentPattern] = {
             seg: SegmentPattern(mode="off") for seg in self.config.segment_pin_map
         }
@@ -458,12 +545,16 @@ class AxiaLittDriver:
             "device_type": self.config.device_type,
             "host": self.config.host,
             "port": self.config.port,
+            "enable_gpio": self.config.enable_gpio,
+            "enable_audio": self.config.enable_audio,
             "gpio_port": self.config.gpio_port,
             "active_low": self.config.active_low,
             "segment_pin_map": self.config.segment_pin_map,
             "segment_labels": self.config.segment_labels,
             "onair85_pin_map": self.config.onair85_pin_map,
             "standby_blue": self.config.standby_blue,
+            "lw_channel": self.config.lw_channel,
+            "audio_db": round(self.audio_db, 1),
             "onair85_mode": self.onair85_mode,
             "sign_active": self.sign_active,
             "connected": self.connected,
@@ -471,6 +562,7 @@ class AxiaLittDriver:
             "current_alert": self.current_alert,
             "segment_states": dict(self.segment_states),
             "pin_states": dict(self.pin_states),
+            "gpi_states": dict(self.gpi_states),
             "patterns": {k: v.model_dump() for k, v in self.current_patterns.items()},
         }
 
@@ -478,6 +570,8 @@ class AxiaLittDriver:
         await self.connect()
         if self.config.device_type == "titus_bpl":
             await self.apply_onair85_mode("off", alert_label="off")
+        elif self.config.device_type == "axia_node":
+            await self.apply_raw_pins([])
         else:
             await self.apply_patterns({}, alert_label="off")
         self._reconnect_task = asyncio.create_task(self._keepalive_loop())
@@ -485,10 +579,8 @@ class AxiaLittDriver:
     async def _keepalive_loop(self):
         while self._running:
             await asyncio.sleep(5.0)
-            if not self.connected and self._running:
+            if not self.connected:
                 await self.connect()
-                if self.connected:
-                    await self._flush_gpo_state()
 
     async def connect(self):
         async with self._conn_lock:
@@ -504,8 +596,11 @@ class AxiaLittDriver:
                     pass
                 self.last_error = None
                 logger.info(f"[{self.config.name}] Connected to Axia LWRP at {self.config.host}:{self.config.port}")
+                event_logger.record("LWRP", f"[{self.config.name}] Connected to {self.config.host}:{self.config.port}")
                 await ws_manager.broadcast({"type": "device_update", "device": self.get_snapshot()})
             except Exception as e:
+                if self.last_error != str(e):
+                    event_logger.record("LWRP", f"[{self.config.name}] Connection failed: {e}", level="ERROR")
                 self.last_error = str(e)
                 self.writer = None
                 self.reader = None
@@ -543,6 +638,8 @@ class AxiaLittDriver:
         return f"GPO {port_num} {''.join(chars)}\r\n"
 
     async def _flush_gpo_state(self):
+        if not self.config.enable_gpio:
+            return
         cmd = self._format_lwrp_gpo_command()
         if not self.connected:
             return
@@ -667,9 +764,19 @@ class AxiaLittDriver:
 
         await ws_manager.broadcast({"type": "device_update", "device": self.get_snapshot()})
 
+    async def apply_raw_pins(self, active_pins: List[int]):
+        await self.stop_all_tasks()
+        for pin in self.pin_states:
+            self.pin_states[pin] = (pin in active_pins)
+        await self._flush_gpo_state()
+        await ws_manager.broadcast({"type": "device_update", "device": self.get_snapshot()})
+
     async def apply_patterns(self, segments: Dict[str, SegmentPattern], alert_label: Optional[str] = None):
         if self.config.device_type == "titus_bpl":
             await self.apply_onair85_mode("off", alert_label=alert_label or "off")
+            return
+        if self.config.device_type == "axia_node":
+            await self.apply_raw_pins([])
             return
 
         await self.stop_all_tasks()
@@ -754,72 +861,58 @@ class DeviceManager:
         needed_vx: Dict[str, tuple] = {}
         needed_silence: Dict[str, tuple] = {}
 
+        for drv in self.drivers.values():
+            if drv.config.enable_gpio and drv.config.device_type == "axia_node" and drv.config.host:
+                needed_gpi.add((drv.config.host.strip(), drv.config.port))
+            if drv.config.enable_audio and drv.config.lw_channel.strip():
+                raw_src = drv.config.lw_channel.strip()
+                m_ip = raw_src if "." in raw_src else lw_channel_to_multicast(int(raw_src) if raw_src.isdigit() else 1001)
+                needed_silence[f"{m_ip}:5004"] = (m_ip, 5004, raw_src)
+
         for flow in self.flows.values():
             if not flow.enabled:
                 continue
-            for node in flow.nodes:
-                if node.kind != "input":
+            for n in flow.nodes:
+                if n.kind != "input":
                     continue
-                cfg = node.config or {}
+                cfg = n.config or {}
                 src = cfg.get("source_type", "gpi")
-                if src == "gpi":
-                    host = str(cfg.get("host", "")).strip()
-                    if host:
-                        needed_gpi.add((host, 93))
-                elif src == "telos_vx":
-                    host = str(cfg.get("vx_host", "")).strip()
-                    show = str(cfg.get("vx_show", "")).strip()
-                    if host:
-                        key = f"{host}:20510:{show}"
-                        needed_vx[key] = (host, 20510, show)
-                elif src == "silence":
-                    raw_src = str(cfg.get("sil_src", "1001")).strip()
-                    if "." in raw_src:
-                        m_ip = raw_src
-                    else:
-                        ch = int(raw_src) if raw_src.isdigit() else 1001
-                        m_ip = lw_channel_to_multicast(ch)
-                    key = f"{m_ip}:5004"
-                    needed_silence[key] = (m_ip, 5004, raw_src)
+                if src == "gpi" and cfg.get("host"):
+                    needed_gpi.add((cfg["host"].strip(), int(cfg.get("port", 93))))
+                elif src == "telos_vx" and cfg.get("vx_host"):
+                    key = f"{cfg['vx_host'].strip()}:20510:{cfg.get('vx_show', '')}"
+                    needed_vx[key] = (cfg["vx_host"].strip(), 20510, cfg.get("vx_show", ""))
+                elif src == "silence" and cfg.get("sil_src"):
+                    raw_src = str(cfg["sil_src"]).strip()
+                    m_ip = raw_src if "." in raw_src else lw_channel_to_multicast(int(raw_src) if raw_src.isdigit() else 1001)
+                    needed_silence[f"{m_ip}:5004"] = (m_ip, 5004, raw_src)
 
-        for key in list(self.gpi_subscribers.keys()):
-            h, p_str = key.split(":")
-            if (h, int(p_str)) not in needed_gpi:
-                sub = self.gpi_subscribers.pop(key)
-                await sub.stop()
         for host, port in needed_gpi:
-            key = f"{host}:{port}"
-            if key not in self.gpi_subscribers:
+            k = f"{host}:{port}"
+            if k not in self.gpi_subscribers:
                 sub = LwrpGpiSubscriber(host, port)
-                self.gpi_subscribers[key] = sub
+                self.gpi_subscribers[k] = sub
                 sub.start()
 
-        for key in list(self.vx_subscribers.keys()):
-            if key not in needed_vx:
-                sub = self.vx_subscribers.pop(key)
-                await sub.stop()
-        for key, (host, port, show) in needed_vx.items():
-            if key not in self.vx_subscribers:
+        for k, (host, port, show) in needed_vx.items():
+            if k not in self.vx_subscribers:
                 sub = TelosVxLwcpSubscriber(host, port, show)
-                self.vx_subscribers[key] = sub
+                self.vx_subscribers[k] = sub
                 sub.start()
 
-        for key in list(self.silence_workers.keys()):
-            if key not in needed_silence:
-                w = self.silence_workers.pop(key)
-                await w.stop()
-        for key, (m_ip, u_port, label) in needed_silence.items():
-            if key not in self.silence_workers:
-                w = LivewireSilenceWorker(m_ip, u_port, label)
-                self.silence_workers[key] = w
-                w.start()
+        for k, (m_ip, port, label) in needed_silence.items():
+            if k not in self.silence_workers:
+                worker = LivewireSilenceWorker(m_ip, port, label)
+                self.silence_workers[k] = worker
+                worker.start()
 
     def _eval_input_node(self, node: FlowNodeModel) -> bool:
         cfg = node.config or {}
         src = cfg.get("source_type", "gpi")
         if src == "gpi":
             host = str(cfg.get("host", "")).strip()
-            sub = self.gpi_subscribers.get(f"{host}:93")
+            port = int(cfg.get("port", 93))
+            sub = self.gpi_subscribers.get(f"{host}:{port}")
             if not sub:
                 return False
             return sub.is_pin_triggered(
@@ -827,31 +920,27 @@ class DeviceManager:
                 int(cfg.get("gpi_pin", 1)),
                 bool(cfg.get("active_low", True)),
             )
-        elif src == "telos_vx":
+        if src == "telos_vx":
             host = str(cfg.get("vx_host", "")).strip()
             show = str(cfg.get("vx_show", "")).strip()
             sub = self.vx_subscribers.get(f"{host}:20510:{show}")
             if not sub:
                 return False
-            return sub.is_line_in_state(
-                int(cfg.get("vx_line", 0)),
-                str(cfg.get("vx_state", "RINGING")),
-            )
-        elif src == "silence":
+            return sub.is_line_in_state(int(cfg.get("vx_line", 1)), str(cfg.get("vx_state", "RINGING")))
+        if src == "silence":
             raw_src = str(cfg.get("sil_src", "1001")).strip()
             m_ip = raw_src if "." in raw_src else lw_channel_to_multicast(int(raw_src) if raw_src.isdigit() else 1001)
             worker = self.silence_workers.get(f"{m_ip}:5004")
-            if not worker:
+            if not worker or worker.last_packet_ts <= 0:
                 return False
             thresh = float(cfg.get("sil_db", -50.0))
-            delay_sec = float(cfg.get("sil_delay", 10.0))
+            delay_s = float(cfg.get("sil_delay", 10.0))
             now = time.monotonic()
-            no_audio = (worker.last_packet_ts == 0.0) or ((now - worker.last_packet_ts) > 1.5)
-            is_silent = no_audio or (worker.current_db <= thresh)
-            if is_silent:
+            silent_now = (now - worker.last_packet_ts) > 2.0 or worker.current_db < thresh
+            if silent_now:
                 if self.silence_since.get(node.id) is None:
                     self.silence_since[node.id] = now
-                if (now - self.silence_since[node.id]) >= delay_sec:
+                if (now - self.silence_since[node.id]) >= delay_s:
                     self.silence_tripped[node.id] = True
             else:
                 self.silence_since[node.id] = None
@@ -859,25 +948,31 @@ class DeviceManager:
             return self.silence_tripped.get(node.id, False)
         return False
 
-    def _eval_boolean_statement(self, expr: str, inputs: List[bool]) -> bool:
+    @staticmethod
+    def _eval_boolean_statement(expr: str, inputs: List[bool]) -> bool:
+        s = (expr or "IN1").upper()
+
+        def _repl(match):
+            idx = int(match.group(1)) - 1
+            return "True" if (0 <= idx < len(inputs) and inputs[idx]) else "False"
+
+        s = re.sub(r"\bIN(\d+)\b", _repl, s)
+        s = re.sub(r"\bXNOR\b", "==", s)
+        s = re.sub(r"\bXOR\b", "!=", s)
+        s = re.sub(r"\bAND\b", "and", s)
+        s = re.sub(r"\bOR\b", "or", s)
+        s = re.sub(r"\bNOT\b", "not", s)
+        if not re.fullmatch(r"[TrueFalsandornot!=()\s]+", s):
+            return False
         try:
-            parsed = (expr or "IN1").upper()
-            for idx in range(max(len(inputs), 8), 0, -1):
-                val = "True" if (idx <= len(inputs) and inputs[idx - 1]) else "False"
-                parsed = re.sub(rf"\bIN{idx}\b", val, parsed)
-            parsed = re.sub(r"\bAND\b", " and ", parsed)
-            parsed = re.sub(r"\bOR\b", " or ", parsed)
-            parsed = re.sub(r"\bNOT\b", " not ", parsed)
-            parsed = re.sub(r"\bXOR\b", " != ", parsed)
-            if not re.fullmatch(r"[TrueFalsandornt!=()\s]+", parsed):
-                return bool(inputs[0]) if inputs else False
-            return bool(eval(parsed, {"__builtins__": None}, {}))
+            return bool(eval(s, {"__builtins__": None}, {}))
         except Exception:
-            return bool(inputs[0]) if inputs else False
+            return False
 
     async def _evaluate_all_flows(self):
         desired_litt: Dict[str, Dict[str, SegmentPattern]] = {d_id: {} for d_id in self.drivers}
         desired_bpl: Dict[str, str] = {}
+        desired_raw_pins: Dict[str, set] = {d_id: set() for d_id in self.drivers}
 
         for flow in self.flows.values():
             if not flow.enabled:
@@ -970,6 +1065,10 @@ class DeviceManager:
                         continue
                     if drv.config.device_type == "titus_bpl":
                         desired_bpl[dev_id] = cfg.get("bpl_mode", "steady_on")
+                    elif drv.config.device_type == "axia_node":
+                        pin_num = int(cfg.get("gpo_pin", 1))
+                        if 1 <= pin_num <= 5:
+                            desired_raw_pins[dev_id].add(pin_num)
                     else:
                         seg = cfg.get("segment", "red")
                         pat_key = cfg.get("pattern", "solid")
@@ -977,28 +1076,70 @@ class DeviceManager:
                         desired_litt[dev_id][seg] = SegmentPattern(**preset)
 
         for dev_id, drv in self.drivers.items():
+            # Sync live GPI state snapshot from any matching LWRP GPI subscriber
+            sub = self.gpi_subscribers.get(f"{drv.config.host}:{drv.config.port}")
+            if sub:
+                p_num = parse_logic_port_number(drv.config.gpio_port)
+                port_map = sub.gpi_states.get(p_num, {})
+                drv.gpi_states = {p: bool(port_map.get(p, False)) for p in range(1, 6)}
+
+            # Sync live audio level (dBFS) if Livewire channel is assigned
+            if drv.config.enable_audio and drv.config.lw_channel.strip():
+                raw_src = drv.config.lw_channel.strip()
+                m_ip = raw_src if "." in raw_src else lw_channel_to_multicast(int(raw_src) if raw_src.isdigit() else 1001)
+                worker = self.silence_workers.get(f"{m_ip}:5004")
+                if worker and worker.last_packet_ts > 0 and (time.monotonic() - worker.last_packet_ts) <= 1.5:
+                    drv.audio_db = worker.current_db
+                else:
+                    drv.audio_db = -60.0
+            else:
+                drv.audio_db = -60.0
+
             if drv.config.device_type == "titus_bpl":
                 target_mode = desired_bpl.get(dev_id, "off")
                 sig = f"bpl:{target_mode}"
                 if self._last_device_signature.get(dev_id) != sig:
                     self._last_device_signature[dev_id] = sig
+                    event_logger.record("OUTPUT", f"[{drv.config.name}] On-Air Light -> {target_mode.upper()}")
                     await drv.apply_onair85_mode(target_mode, alert_label=target_mode)
+            elif drv.config.device_type == "axia_node":
+                pins_sorted = sorted(desired_raw_pins.get(dev_id, set()))
+                sig = f"node:{pins_sorted}"
+                if self._last_device_signature.get(dev_id) != sig:
+                    self._last_device_signature[dev_id] = sig
+                    summary = ", ".join(f"P{p}" for p in pins_sorted) or "ALL OFF"
+                    event_logger.record("OUTPUT", f"[{drv.config.name}] Console/xNode GPO -> {summary}")
+                    await drv.apply_raw_pins(pins_sorted)
             else:
                 seg_map = desired_litt.get(dev_id, {})
                 sig = json.dumps({k: v.model_dump() for k, v in sorted(seg_map.items())})
                 if self._last_device_signature.get(dev_id) != sig:
                     self._last_device_signature[dev_id] = sig
+                    active_summary = ", ".join(f"{k.upper()}:{v.mode}" for k, v in seg_map.items()) or "OFF (STANDBY)"
+                    event_logger.record("OUTPUT", f"[{drv.config.name}] Litt -> {active_summary}")
                     await drv.apply_patterns(seg_map, alert_label="flow" if seg_map else "off")
 
     async def _flow_loop(self):
+        tick_count = 0
         while True:
             try:
                 await self._evaluate_all_flows()
+                tick_count += 1
+                if tick_count % 2 == 0:
+                    levels = {
+                        d_id: round(drv.audio_db, 1)
+                        for d_id, drv in self.drivers.items()
+                        if drv.config.enable_audio and drv.config.lw_channel.strip()
+                    }
+                    if levels:
+                        await ws_manager.broadcast({"type": "audio_levels", "levels": levels})
             except Exception as e:
                 logger.error(f"Flow evaluation error: {e}")
             await asyncio.sleep(0.15)
 
     async def startup(self):
+        event_logger.load_config()
+        event_logger.record("SYSTEM", "Lighthouse controller started")
         for cfg in self.load_config():
             drv = AxiaLittDriver(cfg)
             self.drivers[cfg.id] = drv
@@ -1026,17 +1167,22 @@ class DeviceManager:
             device_type=req.device_type,
             host=req.host.strip(),
             port=req.port,
+            enable_gpio=req.enable_gpio,
+            enable_audio=req.enable_audio,
             gpio_port=req.gpio_port,
             active_low=req.active_low,
             segment_pin_map=req.segment_pin_map or dict(DEFAULT_SEGMENT_MAP),
             segment_labels=req.segment_labels or dict(DEFAULT_SEGMENT_LABELS),
             onair85_pin_map=req.onair85_pin_map or dict(DEFAULT_ONAIR85_PIN_MAP),
             standby_blue=req.standby_blue,
+            lw_channel=(req.lw_channel or "").strip(),
         )
         drv = AxiaLittDriver(cfg)
         self.drivers[cfg.id] = drv
         self.save_config()
+        event_logger.record("DEVICE", f"Added device '{cfg.name}' ({cfg.host}:{cfg.port}, Port {cfg.gpio_port})")
         await drv.start()
+        await self.sync_listeners()
         await ws_manager.broadcast({"type": "full_state", "devices": self.list_snapshots()})
         return drv
 
@@ -1052,6 +1198,10 @@ class DeviceManager:
             drv.config.host = req.host.strip()
         if req.port is not None:
             drv.config.port = req.port
+        if req.enable_gpio is not None:
+            drv.config.enable_gpio = req.enable_gpio
+        if req.enable_audio is not None:
+            drv.config.enable_audio = req.enable_audio
         if req.gpio_port is not None:
             drv.config.gpio_port = req.gpio_port
         if req.active_low is not None:
@@ -1064,11 +1214,14 @@ class DeviceManager:
             drv.config.onair85_pin_map = req.onair85_pin_map
         if req.standby_blue is not None:
             drv.config.standby_blue = req.standby_blue
-
+        if req.lw_channel is not None:
+            drv.config.lw_channel = req.lw_channel.strip()
         self.save_config()
+        event_logger.record("DEVICE", f"Updated device '{drv.config.name}' ({drv.config.host}:{drv.config.port})")
         await drv.disconnect()
         drv._running = True
         await drv.start()
+        await self.sync_listeners()
         self._last_device_signature.pop(device_id, None)
         await ws_manager.broadcast({"type": "full_state", "devices": self.list_snapshots()})
         return drv
@@ -1077,6 +1230,7 @@ class DeviceManager:
         drv = self.drivers.pop(device_id, None)
         if not drv:
             raise HTTPException(status_code=404, detail="Device not found")
+        event_logger.record("DEVICE", f"Removed device '{drv.config.name}'", level="WARN")
         await drv.disconnect()
         self.save_config()
         await ws_manager.broadcast({"type": "full_state", "devices": self.list_snapshots()})
@@ -1098,7 +1252,7 @@ async def lifespan(app: FastAPI):
     await manager.shutdown()
 
 
-app = FastAPI(title="Lighthouse Broadcast Signal Controller", version="3.0.0", lifespan=lifespan)
+app = FastAPI(title="Lighthouse Broadcast Signal Controller", version="3.1.0", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
@@ -1137,6 +1291,7 @@ async def save_flow(flow: SavedFlowModel):
     manager.flows[flow.id] = flow
     manager.save_flows()
     manager._last_device_signature.clear()
+    event_logger.record("FLOW", f"Saved flow '{flow.name}' ({'ENABLED' if flow.enabled else 'PAUSED'})")
     await manager.sync_listeners()
     await ws_manager.broadcast({"type": "flows_updated", "flows": manager.list_flows()})
     return {"status": "saved", "flow": flow.model_dump(by_alias=True)}
@@ -1145,12 +1300,55 @@ async def save_flow(flow: SavedFlowModel):
 @app.delete("/api/flows/{flow_id}")
 async def delete_flow(flow_id: str):
     if flow_id in manager.flows:
+        removed_name = manager.flows[flow_id].name
         del manager.flows[flow_id]
         manager.save_flows()
         manager._last_device_signature.clear()
+        event_logger.record("FLOW", f"Deleted flow '{removed_name}'", level="WARN")
         await manager.sync_listeners()
         await ws_manager.broadcast({"type": "flows_updated", "flows": manager.list_flows()})
     return {"status": "deleted"}
+
+
+@app.get("/api/logs")
+async def get_logs():
+    return {
+        "logs": event_logger.entries[-200:],
+        "syslog": event_logger.syslog_config.model_dump(),
+    }
+
+
+@app.delete("/api/logs")
+async def clear_logs():
+    event_logger.entries.clear()
+    event_logger.record("SYSTEM", "Log buffer cleared by user")
+    return {"status": "cleared", "logs": event_logger.entries}
+
+
+@app.get("/api/logs/export", response_class=PlainTextResponse)
+async def export_logs():
+    ts_name = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return PlainTextResponse(
+        content=event_logger.export_plaintext(),
+        headers={"Content-Disposition": f'attachment; filename="lighthouse-logs-{ts_name}.txt"'},
+    )
+
+
+@app.post("/api/syslog")
+async def update_syslog(cfg: SyslogConfigModel):
+    event_logger.syslog_config = cfg
+    event_logger.save_config()
+    event_logger.record(
+        "SYSLOG",
+        f"Syslog forwarding {'ENABLED -> ' + cfg.host + ':' + str(cfg.port) if cfg.enabled else 'DISABLED'}",
+    )
+    return {"status": "saved", "syslog": cfg.model_dump()}
+
+
+@app.post("/api/syslog/test")
+async def test_syslog():
+    event_logger.record("SYSLOG", "Test syslog message from Lighthouse controller")
+    return {"status": "sent"}
 
 
 @app.websocket("/ws")
@@ -1160,6 +1358,8 @@ async def websocket_endpoint(websocket: WebSocket):
         "type": "full_state",
         "devices": manager.list_snapshots(),
         "flows": manager.list_flows(),
+        "logs": event_logger.entries[-200:],
+        "syslog": event_logger.syslog_config.model_dump(),
     }))
     try:
         while True:
@@ -1169,7 +1369,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 # ---------------------------------------------------------------------------
-# Single-Page Web UI (Streamlined Signal Monitor, Node-RED Logic Flows, Devices)
+# Single-Page Web UI (Streamlined Signal Monitor, Node-RED Logic Flows, Devices, Logs)
 # ---------------------------------------------------------------------------
 HTML_UI = """<!DOCTYPE html>
 <html lang="en" class="dark">
@@ -1344,19 +1544,15 @@ HTML_UI = """<!DOCTYPE html>
       <div class="flex items-center gap-3">
         <div class="w-9 h-9 rounded-lg bg-zinc-900 border border-zinc-700/80 flex items-center justify-center shadow-inner">
           <svg class="w-6 h-6" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <!-- Subtle Beacon Rays -->
             <line x1="5" y1="7.5" x2="8.5" y2="7.5" stroke="#ef4444" stroke-width="1.6" stroke-linecap="round"/>
             <line x1="23.5" y1="7.5" x2="27" y2="7.5" stroke="#ef4444" stroke-width="1.6" stroke-linecap="round"/>
             <line x1="5" y1="15.5" x2="8.5" y2="15.5" stroke="#22c55e" stroke-width="1.6" stroke-linecap="round"/>
             <line x1="23.5" y1="15.5" x2="27" y2="15.5" stroke="#22c55e" stroke-width="1.6" stroke-linecap="round"/>
-            <!-- Top Aluminum Cap -->
             <rect x="11" y="3" width="10" height="2" rx="1" fill="#a1a1aa"/>
-            <!-- 4 Illuminated Litt Segments (Red, Yellow, Green, Blue) -->
             <rect x="11" y="5.7" width="10" height="3.3" rx="0.6" fill="#ef4444"/>
             <rect x="11" y="9.7" width="10" height="3.3" rx="0.6" fill="#eab308"/>
             <rect x="11" y="13.7" width="10" height="3.3" rx="0.6" fill="#22c55e"/>
             <rect x="11" y="17.7" width="10" height="3.3" rx="0.6" fill="#3b82f6"/>
-            <!-- Brushed Aluminum Base & Groove -->
             <rect x="11" y="21.8" width="10" height="7" rx="1" fill="#71717a"/>
             <rect x="15" y="25.5" width="2" height="3.3" rx="0.4" fill="#27272a"/>
           </svg>
@@ -1364,9 +1560,12 @@ HTML_UI = """<!DOCTYPE html>
         <div>
           <div class="flex items-center gap-2">
             <h1 class="font-mono-tech font-extrabold text-lg tracking-wider text-zinc-100">LIGHTHOUSE</h1>
-            <span class="text-[10px] font-mono-tech uppercase px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-              AXIA LWRP &bull; TELOS VX
-            </span>
+            <div id="header-live-stats" class="flex items-center gap-2 text-[10px] font-mono-tech uppercase px-2.5 py-0.5 rounded bg-zinc-900 text-zinc-300 border border-zinc-700/80">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+              <span>0/0 ONLINE</span>
+              <span class="text-zinc-600">&bull;</span>
+              <span class="text-sky-300">0 ACTIVE</span>
+            </div>
           </div>
           <p class="text-[11px] text-zinc-400 hidden sm:block">Yellowtec Litt &amp; Studio On-Air Light Controller</p>
         </div>
@@ -1382,6 +1581,9 @@ HTML_UI = """<!DOCTYPE html>
         </button>
         <button id="tab-devices" onclick="switchTab('devices')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100 transition">
           DEVICES
+        </button>
+        <button id="tab-logs" onclick="switchTab('logs')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100 transition">
+          LOGS
         </button>
       </nav>
     </div>
@@ -1551,14 +1753,14 @@ HTML_UI = """<!DOCTYPE html>
     </section>
 
     <!-- =========================================================
-         VIEW 3: DEVICES (LIST + LIVE GPO PIN TELEMETRY + MODAL)
+         VIEW 3: DEVICES (LIST + LIVE GPO/VU TELEMETRY + MODAL)
          ========================================================= -->
     <section id="view-devices" class="hidden space-y-6">
       <div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-5">
         <div class="flex items-center justify-between gap-4 pb-4 border-b border-zinc-800">
           <div>
             <h2 class="font-mono-tech font-bold text-sm text-zinc-100 uppercase tracking-wider">DEVICES</h2>
-            <p class="text-xs text-zinc-400 mt-0.5">Configured Yellowtec Litt towers (via NotABotYet Litt Interface) and Studio On-Air Lights with live GPIO pin status.</p>
+            <p class="text-xs text-zinc-400 mt-0.5">Configured Yellowtec Litt towers (via NotABotYet Litt Interface), Studio On-Air Lights, and Axia xNodes/Consoles.</p>
           </div>
           <button onclick="openDeviceModal(null)" class="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-mono-tech font-extrabold text-xs tracking-wider uppercase transition shrink-0">
             + NEW DEVICE
@@ -1566,6 +1768,66 @@ HTML_UI = """<!DOCTYPE html>
         </div>
 
         <div id="registered-devices-list" class="mt-4 space-y-2.5"></div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         VIEW 4: ACTIVITY LOGS & SYSLOG FORWARDING
+         ========================================================= -->
+    <section id="view-logs" class="hidden space-y-6">
+      <!-- Syslog Server Configuration Card -->
+      <div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-800">
+          <div>
+            <h2 class="font-mono-tech font-bold text-sm text-zinc-100 uppercase tracking-wider">SYSLOG SERVER FORWARDING</h2>
+            <p class="text-xs text-zinc-400 mt-0.5">Stream real-time LWRP connection, flow trigger, and GPO state events over UDP to a remote syslog collector.</p>
+          </div>
+          <label class="flex items-center gap-2 text-xs font-mono-tech font-bold text-emerald-300 cursor-pointer">
+            <input id="syslog-enabled" type="checkbox" class="accent-emerald-500 w-4 h-4" />
+            ENABLE SYSLOG
+          </label>
+        </div>
+
+        <form onsubmit="saveSyslogConfig(event)" class="mt-4 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end font-mono-tech text-xs">
+          <div class="sm:col-span-2">
+            <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">SYSLOG SERVER IP / HOSTNAME</label>
+            <input id="syslog-host" type="text" placeholder="e.g., 192.168.1.10"
+              class="w-full bg-black border border-zinc-700 rounded px-2.5 py-2 text-zinc-100 focus:outline-none focus:border-emerald-500" />
+          </div>
+          <div>
+            <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">UDP PORT</label>
+            <input id="syslog-port" type="number" value="514" min="1" max="65535"
+              class="w-full bg-black border border-zinc-700 rounded px-2.5 py-2 text-zinc-100 focus:outline-none focus:border-emerald-500" />
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="submit" class="flex-1 px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-extrabold uppercase tracking-wider transition">
+              SAVE
+            </button>
+            <button type="button" onclick="sendTestSyslog()" class="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 font-bold uppercase transition">
+              TEST
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Event Log Viewer & Plaintext Export -->
+      <div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-800">
+          <div>
+            <h2 class="font-mono-tech font-bold text-sm text-zinc-100 uppercase tracking-wider">CONTROLLER EVENT LOG</h2>
+            <p class="text-xs text-zinc-400 mt-0.5">Live audit trail of hardware tallies, LWRP status, and logic flow evaluations.</p>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <a href="/api/logs/export" download class="px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-mono-tech font-extrabold text-xs tracking-wider uppercase transition">
+              EXPORT .TXT
+            </a>
+            <button onclick="clearEventLogs()" class="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 font-mono-tech font-bold text-xs tracking-wider uppercase transition">
+              CLEAR
+            </button>
+          </div>
+        </div>
+
+        <div id="event-logs-console" class="mt-4 bg-black border border-zinc-800 rounded-lg p-3 h-80 overflow-y-auto font-mono-tech text-[11px] space-y-1"></div>
       </div>
     </section>
 
@@ -1592,6 +1854,7 @@ HTML_UI = """<!DOCTYPE html>
             class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-emerald-300 font-mono-tech font-bold uppercase focus:outline-none focus:border-emerald-500">
             <option value="litt">YELLOWTEC LITT 5-SEGMENT TOWER</option>
             <option value="titus_bpl">ON AIR LIGHT</option>
+            <option value="axia_node">AXIA XNODE / CONSOLE (QUASAR / FUSION / IQX)</option>
           </select>
         </div>
 
@@ -1614,78 +1877,104 @@ HTML_UI = """<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-2">
-          <div>
-            <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1">GPIO / CONSOLE LOGIC PORT</label>
-            <input id="dev-gpio" type="text" value="1" required placeholder="e.g., 1, 2, LP-4, GPIO-1"
-              class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
-            <span class="block text-[10px] text-zinc-500 mt-0.5">Hardware port (1-16) or Axia console logic port assignment</span>
+        <!-- Capabilities Checkboxes (GPIO & Audio) -->
+        <div class="flex items-center gap-6 bg-zinc-950 border border-zinc-800 px-3 py-2.5 rounded-lg font-mono-tech">
+          <span class="text-[10px] font-bold text-zinc-400 uppercase">INTERFACES:</span>
+          <label class="flex items-center gap-2 text-xs font-bold text-zinc-100 cursor-pointer">
+            <input id="dev-enable-gpio" type="checkbox" checked onchange="toggleDeviceTypeFields()" class="accent-emerald-500 w-4 h-4" />
+            GPIO
+          </label>
+          <label class="flex items-center gap-2 text-xs font-bold text-sky-300 cursor-pointer">
+            <input id="dev-enable-audio" type="checkbox" onchange="toggleDeviceTypeFields()" class="accent-sky-500 w-4 h-4" />
+            AUDIO
+          </label>
+        </div>
+
+        <!-- GPIO Settings Section (Shown when GPIO is checked) -->
+        <div id="gpio-settings-section" class="space-y-3 pt-2 border-t border-zinc-800">
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1">GPIO / CONSOLE LOGIC PORT</label>
+              <input id="dev-gpio" type="text" value="1" placeholder="e.g., 1, 2, LP-4, GPIO-1"
+                class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-emerald-500" />
+              <span class="block text-[10px] text-zinc-500 mt-0.5">Hardware port (1-16) or Axia console logic port assignment</span>
+            </div>
+            <div>
+              <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1">LOGIC POLARITY</label>
+              <select id="dev-polarity" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech uppercase focus:outline-none focus:border-emerald-500">
+                <option value="true">ACTIVE LOW (AXIA STANDARD)</option>
+                <option value="false">ACTIVE HIGH</option>
+              </select>
+            </div>
           </div>
-          <div>
-            <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1">LOGIC POLARITY</label>
-            <select id="dev-polarity" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech uppercase focus:outline-none focus:border-emerald-500">
-              <option value="true">ACTIVE LOW (AXIA STANDARD)</option>
-              <option value="false">ACTIVE HIGH</option>
-            </select>
+
+          <!-- Yellowtec Litt Pin Mapping -->
+          <div id="litt-pin-fields" class="pt-2 border-t border-zinc-800/80">
+            <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1.5">LITT SEGMENT &rarr; PIN MAPPING</label>
+            <div class="grid grid-cols-5 gap-1.5 text-center font-mono-tech">
+              <div>
+                <span class="block text-[10px] text-red-400 font-bold mb-1">RED</span>
+                <input id="pin-red" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+              </div>
+              <div>
+                <span class="block text-[10px] text-yellow-400 font-bold mb-1">YEL</span>
+                <input id="pin-yellow" type="number" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+              </div>
+              <div>
+                <span class="block text-[10px] text-emerald-400 font-bold mb-1">GRN</span>
+                <input id="pin-green" type="number" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+              </div>
+              <div>
+                <span class="block text-[10px] text-blue-400 font-bold mb-1">BLU</span>
+                <input id="pin-blue" type="number" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+              </div>
+              <div>
+                <span class="block text-[10px] text-zinc-200 font-bold mb-1">WHT</span>
+                <input id="pin-white" type="number" value="5" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+              </div>
+            </div>
+          </div>
+
+          <!-- On Air Light Pin Mapping -->
+          <div id="bpl-pin-fields" class="hidden pt-2 border-t border-zinc-800/80 space-y-2.5">
+            <div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-2.5 py-2 rounded">
+              <span class="font-mono-tech text-[11px] font-bold text-sky-300">STANDBY BLUE ILLUMINATION</span>
+              <select id="bpl-standby-blue" class="bg-black border border-zinc-700 px-2 py-1 text-zinc-100 font-mono-tech text-[11px]">
+                <option value="true">ENABLED (ROYAL BLUE WHEN IDLE)</option>
+                <option value="false">DISABLED (DARK WHEN IDLE)</option>
+              </select>
+            </div>
+            <div>
+              <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1">ON-AIR 85 RJ45 PIN &rarr; AXIA GPO PIN</label>
+              <div class="grid grid-cols-4 gap-1.5 text-center font-mono-tech">
+                <div>
+                  <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 1 (P2)</span>
+                  <input id="bpl-in1" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                </div>
+                <div>
+                  <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 2 (P3)</span>
+                  <input id="bpl-in2" type="number" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                </div>
+                <div>
+                  <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 3 (P4)</span>
+                  <input id="bpl-in3" type="number" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                </div>
+                <div>
+                  <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 4 (P5)</span>
+                  <input id="bpl-in4" type="number" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
-        <!-- Yellowtec Litt Pin Mapping -->
-        <div id="litt-pin-fields" class="pt-2 border-t border-zinc-800">
-          <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1.5">LITT SEGMENT &rarr; PIN MAPPING</label>
-          <div class="grid grid-cols-5 gap-1.5 text-center font-mono-tech">
-            <div>
-              <span class="block text-[10px] text-red-400 font-bold mb-1">RED</span>
-              <input id="pin-red" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-            </div>
-            <div>
-              <span class="block text-[10px] text-yellow-400 font-bold mb-1">YEL</span>
-              <input id="pin-yellow" type="number" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-            </div>
-            <div>
-              <span class="block text-[10px] text-emerald-400 font-bold mb-1">GRN</span>
-              <input id="pin-green" type="number" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-            </div>
-            <div>
-              <span class="block text-[10px] text-blue-400 font-bold mb-1">BLU</span>
-              <input id="pin-blue" type="number" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-            </div>
-            <div>
-              <span class="block text-[10px] text-zinc-200 font-bold mb-1">WHT</span>
-              <input id="pin-white" type="number" value="5" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-            </div>
-          </div>
-        </div>
-
-        <!-- On Air Light Pin Mapping -->
-        <div id="bpl-pin-fields" class="hidden pt-2 border-t border-zinc-800 space-y-2.5">
-          <div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-2.5 py-2 rounded">
-            <span class="font-mono-tech text-[11px] font-bold text-sky-300">STANDBY BLUE ILLUMINATION</span>
-            <select id="bpl-standby-blue" class="bg-black border border-zinc-700 px-2 py-1 text-zinc-100 font-mono-tech text-[11px]">
-              <option value="true">ENABLED (ROYAL BLUE WHEN IDLE)</option>
-              <option value="false">DISABLED (DARK WHEN IDLE)</option>
-            </select>
-          </div>
+        <!-- Audio Channel Settings Section (Shown when Audio is checked) -->
+        <div id="audio-settings-section" class="hidden pt-2 border-t border-zinc-800 space-y-2">
           <div>
-            <label class="block font-mono-tech font-bold text-zinc-400 uppercase mb-1">ON-AIR 85 RJ45 PIN &rarr; AXIA GPO PIN</label>
-            <div class="grid grid-cols-4 gap-1.5 text-center font-mono-tech">
-              <div>
-                <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 1 (P2)</span>
-                <input id="bpl-in1" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-              </div>
-              <div>
-                <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 2 (P3)</span>
-                <input id="bpl-in2" type="number" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-              </div>
-              <div>
-                <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 3 (P4)</span>
-                <input id="bpl-in3" type="number" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-              </div>
-              <div>
-                <span class="block text-[10px] text-zinc-300 font-bold mb-1">IN 4 (P5)</span>
-                <input id="bpl-in4" type="number" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 py-1 text-center text-zinc-100" />
-              </div>
-            </div>
+            <label class="block font-mono-tech font-bold text-sky-300 uppercase mb-1">LIVEWIRE AUDIO STREAM CHANNEL / MULTICAST IP</label>
+            <input id="dev-lw-channel" type="text" placeholder="e.g., 1001 or 239.192.3.233"
+              class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-mono-tech focus:outline-none focus:border-sky-500" />
+            <span class="block text-[10px] text-zinc-500 mt-0.5">Displays a live dBFS VU meter on the Devices page and feeds Silence Sensor flow nodes.</span>
           </div>
         </div>
 
@@ -1731,32 +2020,32 @@ HTML_UI = """<!DOCTYPE html>
           </div>
 
           <div id="nm-in-gpi" class="space-y-2">
+            <div>
+              <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PREFILL FROM REGISTERED AXIA DEVICE (OPTIONAL)</label>
+              <select id="nm-gpi-device-preset" onchange="applyGpiDevicePreset(this.value)" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-sky-300 font-bold">
+                <option value="">-- MANUAL IP / PORT ENTRY --</option>
+              </select>
+            </div>
             <div class="grid grid-cols-2 gap-2">
               <div>
                 <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">AXIA NODE / CONSOLE IP</label>
                 <input id="nm-gpi-host" type="text" placeholder="192.168.1.40" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" />
               </div>
               <div>
-                <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">GPI / LOGIC PORT</label>
+                <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">LOGIC / GPIO PORT</label>
                 <input id="nm-gpi-port" type="text" value="1" placeholder="1 or LP-1" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" />
               </div>
             </div>
             <div class="grid grid-cols-2 gap-2">
               <div>
-                <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PIN (1-5)</label>
-                <select id="nm-gpi-pin" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100">
-                  <option value="1">PIN 1</option>
-                  <option value="2">PIN 2</option>
-                  <option value="3">PIN 3</option>
-                  <option value="4">PIN 4</option>
-                  <option value="5">PIN 5</option>
-                </select>
+                <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">GPI PIN (1-5)</label>
+                <input id="nm-gpi-pin" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" />
               </div>
               <div>
-                <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TRIGGER STATE</label>
+                <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TRIGGER POLARITY</label>
                 <select id="nm-gpi-low" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100">
-                  <option value="true">ACTIVE LOW (ON)</option>
-                  <option value="false">ACTIVE HIGH (OFF)</option>
+                  <option value="true">ACTIVE LOW</option>
+                  <option value="false">ACTIVE HIGH</option>
                 </select>
               </div>
             </div>
@@ -1766,7 +2055,7 @@ HTML_UI = """<!DOCTYPE html>
             <div class="grid grid-cols-2 gap-2">
               <div>
                 <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TELOS VX ENGINE IP</label>
-                <input id="nm-vx-host" type="text" placeholder="192.168.1.70" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" />
+                <input id="nm-vx-host" type="text" placeholder="192.168.1.60" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" />
               </div>
               <div>
                 <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">VX SHOW NAME</label>
@@ -1791,6 +2080,12 @@ HTML_UI = """<!DOCTYPE html>
           </div>
 
           <div id="nm-in-silence" class="hidden space-y-2">
+            <div>
+              <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PREFILL STREAM FROM REGISTERED DEVICE (OPTIONAL)</label>
+              <select id="nm-sil-device-preset" onchange="applySilenceDevicePreset(this.value)" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-sky-300 font-bold">
+                <option value="">-- MANUAL LIVEWIRE CHANNEL / MULTICAST --</option>
+              </select>
+            </div>
             <div class="grid grid-cols-2 gap-2">
               <div>
                 <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">LW CHANNEL / MULTICAST</label>
@@ -1897,6 +2192,17 @@ HTML_UI = """<!DOCTYPE html>
             <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">ON AIR LIGHT FLASH PATTERN</label>
             <select id="nm-out-bpl-mode" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 uppercase"></select>
           </div>
+
+          <div id="nm-out-node-wrap" class="hidden">
+            <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">CONSOLE / XNODE GPO PIN TO ACTIVATE (1-5)</label>
+            <select id="nm-out-node-pin" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-emerald-300 font-bold uppercase">
+              <option value="1">GPO PIN 1</option>
+              <option value="2">GPO PIN 2</option>
+              <option value="3">GPO PIN 3</option>
+              <option value="4">GPO PIN 4</option>
+              <option value="5">GPO PIN 5</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1975,6 +2281,8 @@ HTML_UI = """<!DOCTYPE html>
 
     let devices = [];
     let flows = [];
+    let eventLogs = [];
+    let syslogCfg = { enabled: false, host: '', port: 514, facility: 16 };
     let editingFlowId = null;
     let draftNodes = [];
     let draftWires = [];
@@ -1984,8 +2292,29 @@ HTML_UI = """<!DOCTYPE html>
     let draggedPaletteKind = null;
     let gridSnapSize = 20;
 
-    function snap(val) {
-      return Math.max(0, Math.round(val / gridSnapSize) * gridSnapSize);
+    function snap(v) {
+      return Math.max(0, Math.round(v / gridSnapSize) * gridSnapSize);
+    }
+
+    function updateHeaderLiveStats() {
+      const el = document.getElementById('header-live-stats');
+      if (!el) return;
+      const total = devices.length;
+      const online = devices.filter(d => d.connected).length;
+      const activeOutputs = devices.filter(d => {
+        if (d.device_type === 'titus_bpl') return !!d.sign_active;
+        if (d.device_type === 'axia_node') return d.pin_states && Object.values(d.pin_states).some(Boolean);
+        return d.segment_states && Object.values(d.segment_states).some(Boolean);
+      }).length;
+      const dotColor = total === 0
+        ? 'bg-zinc-500'
+        : (online === total ? 'bg-emerald-400' : (online > 0 ? 'bg-amber-400' : 'bg-red-500'));
+      el.innerHTML = `
+        <span class="w-1.5 h-1.5 rounded-full ${dotColor}"></span>
+        <span>${online}/${total} DEVICES ONLINE</span>
+        <span class="text-zinc-600">&bull;</span>
+        <span class="${activeOutputs > 0 ? 'text-emerald-400 font-bold' : 'text-sky-300'}">${activeOutputs} ACTIVE</span>
+      `;
     }
 
     function updateGridSnap(val) {
@@ -2009,7 +2338,7 @@ HTML_UI = """<!DOCTYPE html>
     }
 
     function switchTab(tab) {
-      ['monitor', 'flows', 'devices'].forEach(t => {
+      ['monitor', 'flows', 'devices', 'logs'].forEach(t => {
         document.getElementById(`view-${t}`).classList.toggle('hidden', t !== tab);
         const btn = document.getElementById(`tab-${t}`);
         if (t === tab) {
@@ -2021,6 +2350,7 @@ HTML_UI = """<!DOCTYPE html>
       if (tab === 'monitor') renderDevicesMonitor();
       if (tab === 'flows') renderSavedFlowsList();
       if (tab === 'devices') renderRegisteredDevicesList();
+      if (tab === 'logs') renderEventLogs();
     }
 
     // -----------------------------------------------------------------------
@@ -2028,17 +2358,26 @@ HTML_UI = """<!DOCTYPE html>
     // -----------------------------------------------------------------------
     async function loadInitialData() {
       try {
-        const [devRes, flowRes] = await Promise.all([
+        const [devRes, flowRes, logRes] = await Promise.all([
           fetch('/api/devices'),
-          fetch('/api/flows')
+          fetch('/api/flows'),
+          fetch('/api/logs')
         ]);
         const devData = await devRes.json();
         const flowData = await flowRes.json();
+        const logData = await logRes.json();
         devices = devData.devices || [];
         flows = flowData.flows || [];
+        eventLogs = logData.logs || [];
+        if (logData.syslog) {
+          syslogCfg = logData.syslog;
+          syncSyslogInputs();
+        }
+        updateHeaderLiveStats();
         renderDevicesMonitor();
         renderSavedFlowsList();
         renderRegisteredDevicesList();
+        renderEventLogs();
       } catch (err) {
         console.error('Initial load failed:', err);
       }
@@ -2052,13 +2391,21 @@ HTML_UI = """<!DOCTYPE html>
         if (msg.type === 'full_state') {
           if (msg.devices) devices = msg.devices;
           if (msg.flows) flows = msg.flows;
+          if (msg.logs) eventLogs = msg.logs;
+          if (msg.syslog) {
+            syslogCfg = msg.syslog;
+            syncSyslogInputs();
+          }
+          updateHeaderLiveStats();
           renderDevicesMonitor();
           renderSavedFlowsList();
           renderRegisteredDevicesList();
+          renderEventLogs();
         } else if (msg.type === 'device_update' && msg.device) {
           const idx = devices.findIndex(d => d.id === msg.device.id);
           if (idx !== -1) devices[idx] = msg.device;
           else devices.push(msg.device);
+          updateHeaderLiveStats();
           renderDevicesMonitor();
           renderRegisteredDevicesList();
         } else if (msg.type === 'segment_tick') {
@@ -2067,6 +2414,7 @@ HTML_UI = """<!DOCTYPE html>
             dev.segment_states = msg.segment_states;
             if (msg.pin_states) dev.pin_states = msg.pin_states;
             dev.connected = msg.connected;
+            updateHeaderLiveStats();
             renderDevicesMonitor();
             renderRegisteredDevicesList();
           }
@@ -2077,15 +2425,116 @@ HTML_UI = """<!DOCTYPE html>
             dev.onair85_mode = msg.onair85_mode;
             if (msg.pin_states) dev.pin_states = msg.pin_states;
             dev.connected = msg.connected;
+            updateHeaderLiveStats();
             renderDevicesMonitor();
             renderRegisteredDevicesList();
           }
         } else if (msg.type === 'flows_updated' && msg.flows) {
           flows = msg.flows;
           renderSavedFlowsList();
+        } else if (msg.type === 'audio_levels' && msg.levels) {
+          Object.entries(msg.levels).forEach(([dId, dbVal]) => {
+            const dev = devices.find(d => d.id === dId);
+            if (dev) {
+              dev.audio_db = dbVal;
+              updateDeviceVuDom(dId, dbVal);
+            }
+          });
+        } else if (msg.type === 'log_entry' && msg.entry) {
+          eventLogs.push(msg.entry);
+          if (eventLogs.length > 300) eventLogs.shift();
+          renderEventLogs();
         }
       };
       ws.onclose = () => setTimeout(connectWebSocket, 2500);
+    }
+
+    function dbToVuPercent(db) {
+      const clamped = Math.max(-60, Math.min(0, Number(db) || -60));
+      return Math.round(((clamped + 60) / 60) * 100);
+    }
+
+    function updateDeviceVuDom(devId, dbVal) {
+      const fillEl = document.getElementById(`vu-fill-${devId}`);
+      const textEl = document.getElementById(`vu-db-${devId}`);
+      if (fillEl) {
+        const pct = dbToVuPercent(dbVal);
+        fillEl.style.width = `${pct}%`;
+        fillEl.className = `h-full transition-all duration-150 ${dbVal > -6 ? 'bg-red-500' : (dbVal > -18 ? 'bg-amber-400' : 'bg-emerald-400')}`;
+      }
+      if (textEl) {
+        textEl.textContent = dbVal <= -59 ? '-INF' : `${dbVal.toFixed(0)} dB`;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // View 4: Event Logs & Syslog Controls
+    // -----------------------------------------------------------------------
+    function syncSyslogInputs() {
+      const enEl = document.getElementById('syslog-enabled');
+      const hostEl = document.getElementById('syslog-host');
+      const portEl = document.getElementById('syslog-port');
+      if (enEl) enEl.checked = !!syslogCfg.enabled;
+      if (hostEl) hostEl.value = syslogCfg.host || '';
+      if (portEl) portEl.value = syslogCfg.port || 514;
+    }
+
+    function renderEventLogs() {
+      const box = document.getElementById('event-logs-console');
+      if (!box) return;
+      if (eventLogs.length === 0) {
+        box.innerHTML = `<div class="text-zinc-500 py-4 text-center">No log events recorded yet.</div>`;
+        return;
+      }
+      box.innerHTML = eventLogs.slice().reverse().map(e => {
+        const lvlColor = e.level === 'ERROR'
+          ? 'text-red-400'
+          : (e.level === 'WARN' ? 'text-amber-400' : 'text-emerald-400');
+        return `
+          <div class="flex items-start gap-2 border-b border-zinc-900/90 pb-1">
+            <span class="text-zinc-500 shrink-0">${e.ts}</span>
+            <span class="${lvlColor} font-bold shrink-0">[${e.level}]</span>
+            <span class="text-sky-400 shrink-0">[${e.category}]</span>
+            <span class="text-zinc-200 break-all">${e.message}</span>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function saveSyslogConfig(e) {
+      e.preventDefault();
+      const payload = {
+        enabled: document.getElementById('syslog-enabled').checked,
+        host: document.getElementById('syslog-host').value.trim(),
+        port: parseInt(document.getElementById('syslog-port').value, 10) || 514,
+        facility: 16
+      };
+      const res = await fetch('/api/syslog', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        syslogCfg = payload;
+        showToast(payload.enabled ? `Syslog forwarding saved (${payload.host}:${payload.port}).` : 'Syslog forwarding disabled.');
+      } else {
+        showToast('Failed to save Syslog settings.', true);
+      }
+    }
+
+    async function sendTestSyslog() {
+      await fetch('/api/syslog/test', { method: 'POST' });
+      showToast('Sent test log entry to buffer & Syslog server.');
+    }
+
+    async function clearEventLogs() {
+      const res = await fetch('/api/logs', { method: 'DELETE' });
+      if (res.ok) {
+        const data = await res.json();
+        eventLogs = data.logs || [];
+        renderEventLogs();
+        showToast('Event log cleared.');
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -2093,12 +2542,13 @@ HTML_UI = """<!DOCTYPE html>
     // -----------------------------------------------------------------------
     function renderDevicesMonitor() {
       const grid = document.getElementById('devices-grid');
-      if (devices.length === 0) {
-        grid.innerHTML = `<div class="col-span-full text-center py-12 text-zinc-500 font-mono-tech text-xs border border-dashed border-zinc-800 rounded-xl">No devices configured. Click DEVICES to add a Yellowtec Litt or On-Air Light.</div>`;
+      const displayDevices = devices.filter(d => d.device_type !== 'axia_node');
+      if (displayDevices.length === 0) {
+        grid.innerHTML = `<div class="col-span-full text-center py-12 text-zinc-500 font-mono-tech text-xs border border-dashed border-zinc-800 rounded-xl">No tally lights configured. Click DEVICES to add a Yellowtec Litt, On-Air Light, or Axia xNode/Console.</div>`;
         return;
       }
 
-      grid.innerHTML = devices.map(dev => {
+      grid.innerHTML = displayDevices.map(dev => {
         const isBpl = dev.device_type === 'titus_bpl';
         const statusDot = dev.connected ? 'bg-emerald-500' : 'bg-red-500';
 
@@ -2216,7 +2666,11 @@ HTML_UI = """<!DOCTYPE html>
 
       container.innerHTML = devices.map(dev => {
         const isBpl = dev.device_type === 'titus_bpl';
+        const isAxiaNode = dev.device_type === 'axia_node';
+        const hasGpio = dev.enable_gpio !== false;
+        const hasAudio = !!dev.enable_audio && !!(dev.lw_channel && dev.lw_channel.trim());
         const pinStates = dev.pin_states || {};
+        const gpiStates = dev.gpi_states || {};
 
         // Build clean Axia-style 5-square GPO Output indicator strip
         const pinSquares = [1, 2, 3, 4, 5].map(p => {
@@ -2225,7 +2679,7 @@ HTML_UI = """<!DOCTYPE html>
           if (isBpl && dev.onair85_pin_map) {
             const foundIn = Object.entries(dev.onair85_pin_map).find(([, pinNum]) => Number(pinNum) === p);
             if (foundIn) roleTag = ` (${foundIn[0].toUpperCase()})`;
-          } else if (!isBpl && dev.segment_pin_map) {
+          } else if (!isBpl && !isAxiaNode && dev.segment_pin_map) {
             const foundSeg = Object.entries(dev.segment_pin_map).find(([, pinNum]) => Number(pinNum) === p);
             if (foundSeg) roleTag = ` (${foundSeg[0].slice(0, 3).toUpperCase()})`;
           }
@@ -2239,6 +2693,31 @@ HTML_UI = """<!DOCTYPE html>
           `;
         }).join('');
 
+        const gpiSquares = isAxiaNode ? [1, 2, 3, 4, 5].map(p => {
+          const isInActive = !!(gpiStates[p] || gpiStates[String(p)]);
+          const squareStyle = isInActive
+            ? 'bg-emerald-500 border-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.65)]'
+            : 'bg-[#092918] border-[#134229]';
+          return `
+            <span class="w-4 h-3.5 rounded-[2px] border transition-colors ${squareStyle}"
+                  title="Input ${p}: ${isInActive ? 'ACTIVE' : 'IDLE'}"></span>
+          `;
+        }).join('') : '';
+
+        const dbVal = typeof dev.audio_db === 'number' ? dev.audio_db : -60;
+        const vuPct = dbToVuPercent(dbVal);
+        const vuBarColor = dbVal > -6 ? 'bg-red-500' : (dbVal > -18 ? 'bg-amber-400' : 'bg-emerald-400');
+
+        const typeBadge = isBpl
+          ? 'ON AIR LIGHT'
+          : (isAxiaNode ? 'AXIA XNODE / CONSOLE' : 'YELLOWTEC LITT LIGHT');
+        const gpioMeta = hasGpio
+          ? ` &bull; PORT: <span class="text-zinc-200 font-bold">${dev.gpio_port}</span> &bull; ${dev.active_low ? 'ACTIVE LOW' : 'ACTIVE HIGH'}`
+          : '';
+        const lwBadge = hasAudio
+          ? ` &bull; AUDIO CH: <span class="text-sky-300 font-bold">${dev.lw_channel}</span>`
+          : '';
+
         return `
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-zinc-950 border border-zinc-800 hover:border-zinc-700 rounded-lg px-4 py-3">
             <div class="space-y-1.5">
@@ -2246,20 +2725,38 @@ HTML_UI = """<!DOCTYPE html>
                 <span class="w-2 h-2 rounded-full ${dev.connected ? 'bg-emerald-500' : 'bg-red-500'}"></span>
                 <span class="font-mono-tech font-extrabold text-sm text-zinc-100">${dev.name}</span>
                 <span class="text-[10px] font-mono-tech px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-sky-300">
-                  ${isBpl ? 'ON AIR LIGHT' : 'YELLOWTEC LITT LIGHT'}
+                  ${typeBadge}
                 </span>
               </div>
               <div class="text-[11px] font-mono-tech text-zinc-400">
-                ${dev.host}:${dev.port} &bull; LOGIC/GPIO PORT: <span class="text-zinc-200 font-bold">${dev.gpio_port}</span> &bull; ${dev.active_low ? 'ACTIVE LOW' : 'ACTIVE HIGH'}
+                ${dev.host}:${dev.port}${gpioMeta}${lwBadge}
               </div>
             </div>
-            <div class="flex items-center gap-4 shrink-0">
+            <div class="flex flex-wrap items-center gap-4 shrink-0">
+              ${hasAudio ? `
+              <div class="flex flex-col items-start gap-1 min-w-[116px]">
+                <div class="w-full flex items-center justify-between text-[9px] font-mono-tech font-bold uppercase tracking-wider">
+                  <span class="text-sky-300">VU (${dev.lw_channel})</span>
+                  <span id="vu-db-${dev.id}" class="text-zinc-400">${dbVal <= -59 ? '-INF' : dbVal.toFixed(0) + ' dB'}</span>
+                </div>
+                <div class="w-full h-3.5 bg-zinc-900 border border-zinc-700 rounded-[2px] overflow-hidden p-[1px]">
+                  <div id="vu-fill-${dev.id}" style="width: ${vuPct}%" class="h-full transition-all duration-150 ${vuBarColor}"></div>
+                </div>
+              </div>` : ''}
+              ${(hasGpio && isAxiaNode) ? `
+              <div class="flex flex-col items-center gap-1">
+                <span class="text-[9px] font-mono-tech font-bold uppercase tracking-wider text-zinc-400">INPUTS</span>
+                <div class="flex items-center gap-1">
+                  ${gpiSquares}
+                </div>
+              </div>` : ''}
+              ${hasGpio ? `
               <div class="flex flex-col items-center gap-1">
                 <span class="text-[9px] font-mono-tech font-bold uppercase tracking-wider text-zinc-400">OUTPUTS</span>
                 <div class="flex items-center gap-1">
                   ${pinSquares}
                 </div>
-              </div>
+              </div>` : ''}
               <div class="flex items-center gap-2">
                 <button onclick="openDeviceModal('${dev.id}')" class="px-3 py-1.5 rounded bg-sky-950/70 hover:bg-sky-900 border border-sky-800 text-sky-300 font-mono-tech font-bold text-xs">
                   EDIT
@@ -2275,9 +2772,16 @@ HTML_UI = """<!DOCTYPE html>
     }
 
     function toggleDeviceTypeFields() {
-      const isBpl = document.getElementById('dev-type').value === 'titus_bpl';
-      document.getElementById('litt-pin-fields').classList.toggle('hidden', isBpl);
-      document.getElementById('bpl-pin-fields').classList.toggle('hidden', !isBpl);
+      const val = document.getElementById('dev-type').value;
+      const isBpl = val === 'titus_bpl';
+      const isNode = val === 'axia_node';
+      const gpioChecked = document.getElementById('dev-enable-gpio').checked;
+      const audioChecked = document.getElementById('dev-enable-audio').checked;
+
+      document.getElementById('gpio-settings-section').classList.toggle('hidden', !gpioChecked);
+      document.getElementById('audio-settings-section').classList.toggle('hidden', !audioChecked);
+      document.getElementById('litt-pin-fields').classList.toggle('hidden', !gpioChecked || isBpl || isNode);
+      document.getElementById('bpl-pin-fields').classList.toggle('hidden', !gpioChecked || !isBpl);
     }
 
     function openDeviceModal(deviceId) {
@@ -2292,22 +2796,22 @@ HTML_UI = """<!DOCTYPE html>
         document.getElementById('dev-name').value = dev.name;
         document.getElementById('dev-host').value = dev.host;
         document.getElementById('dev-port').value = dev.port;
+        document.getElementById('dev-enable-gpio').checked = dev.enable_gpio !== false;
+        document.getElementById('dev-enable-audio').checked = !!dev.enable_audio;
         document.getElementById('dev-gpio').value = dev.gpio_port;
         document.getElementById('dev-polarity').value = dev.active_low ? 'true' : 'false';
-
-        if (dev.segment_pin_map) {
-          document.getElementById('pin-red').value = dev.segment_pin_map.red || 1;
-          document.getElementById('pin-yellow').value = dev.segment_pin_map.yellow || 2;
-          document.getElementById('pin-green').value = dev.segment_pin_map.green || 3;
-          document.getElementById('pin-blue').value = dev.segment_pin_map.blue || 4;
-          document.getElementById('pin-white').value = dev.segment_pin_map.white || 5;
-        }
-        if (dev.onair85_pin_map) {
-          document.getElementById('bpl-in1').value = dev.onair85_pin_map.in1 || 1;
-          document.getElementById('bpl-in2').value = dev.onair85_pin_map.in2 || 2;
-          document.getElementById('bpl-in3').value = dev.onair85_pin_map.in3 || 3;
-          document.getElementById('bpl-in4').value = dev.onair85_pin_map.in4 || 4;
-        }
+        document.getElementById('dev-lw-channel').value = dev.lw_channel || '';
+        const segMap = dev.segment_pin_map || { red: 1, yellow: 2, green: 3, blue: 4, white: 5 };
+        document.getElementById('pin-red').value = segMap.red || 1;
+        document.getElementById('pin-yellow').value = segMap.yellow || 2;
+        document.getElementById('pin-green').value = segMap.green || 3;
+        document.getElementById('pin-blue').value = segMap.blue || 4;
+        document.getElementById('pin-white').value = segMap.white || 5;
+        const bplMap = dev.onair85_pin_map || { in1: 1, in2: 2, in3: 3, in4: 4 };
+        document.getElementById('bpl-in1').value = bplMap.in1 || 1;
+        document.getElementById('bpl-in2').value = bplMap.in2 || 2;
+        document.getElementById('bpl-in3').value = bplMap.in3 || 3;
+        document.getElementById('bpl-in4').value = bplMap.in4 || 4;
         document.getElementById('bpl-standby-blue').value = dev.standby_blue !== false ? 'true' : 'false';
       } else {
         title.textContent = 'ADD NEW DEVICE';
@@ -2315,7 +2819,10 @@ HTML_UI = """<!DOCTYPE html>
         document.getElementById('device-form').reset();
         document.getElementById('dev-type').value = 'litt';
         document.getElementById('dev-port').value = 93;
+        document.getElementById('dev-enable-gpio').checked = true;
+        document.getElementById('dev-enable-audio').checked = false;
         document.getElementById('dev-gpio').value = '1';
+        document.getElementById('dev-lw-channel').value = '';
       }
       toggleDeviceTypeFields();
       modal.classList.remove('hidden');
@@ -2329,11 +2836,15 @@ HTML_UI = """<!DOCTYPE html>
       e.preventDefault();
       const editId = document.getElementById('edit-device-id').value;
       const devType = document.getElementById('dev-type').value;
+      const enableGpio = document.getElementById('dev-enable-gpio').checked;
+      const enableAudio = document.getElementById('dev-enable-audio').checked;
       const payload = {
         name: document.getElementById('dev-name').value.trim().toUpperCase(),
         device_type: devType,
         host: document.getElementById('dev-host').value.trim(),
         port: parseInt(document.getElementById('dev-port').value, 10) || 93,
+        enable_gpio: enableGpio,
+        enable_audio: enableAudio,
         gpio_port: document.getElementById('dev-gpio').value.trim() || '1',
         active_low: document.getElementById('dev-polarity').value === 'true',
         segment_pin_map: {
@@ -2349,7 +2860,8 @@ HTML_UI = """<!DOCTYPE html>
           in3: parseInt(document.getElementById('bpl-in3').value, 10) || 3,
           in4: parseInt(document.getElementById('bpl-in4').value, 10) || 4
         },
-        standby_blue: document.getElementById('bpl-standby-blue').value === 'true'
+        standby_blue: document.getElementById('bpl-standby-blue').value === 'true',
+        lw_channel: enableAudio ? document.getElementById('dev-lw-channel').value.trim() : ''
       };
 
       const url = editId ? `/api/devices/${editId}` : '/api/devices';
@@ -2473,11 +2985,11 @@ HTML_UI = """<!DOCTYPE html>
       const name = document.getElementById('flow-editor-name').value.trim() || 'Untitled Flow';
       const enabled = document.getElementById('flow-editor-enabled').checked;
       const payload = {
-        id: editingFlowId || ('flow-' + Math.random().toString(36).substring(2, 7)),
+        id: editingFlowId || ('flow-' + Math.random().toString(36).substring(2, 8)),
         name,
         enabled,
-        nodes: draftNodes.map(({ id, kind, title, x, y, config }) => ({ id, kind, title, x, y, config })),
-        wires: draftWires.map(({ id, from, to }) => ({ id, from, to }))
+        nodes: draftNodes,
+        wires: draftWires
       };
 
       const res = await fetch('/api/flows', {
@@ -2534,27 +3046,45 @@ HTML_UI = """<!DOCTYPE html>
         gate: { gate_type: 'gate_and' },
         translator: { tr_mode: 'statement', tr_expr: 'IN1 AND NOT IN2' },
         delay: { delay_mode: 'delay_on', delay_on_sec: 2.0, delay_off_sec: 2.0 },
-        output: { device_id: defaultDev, segment: 'red', pattern: 'solid', bpl_mode: 'steady_on' }
+        output: { device_id: defaultDev, segment: 'red', pattern: 'solid', bpl_mode: 'steady_on', gpo_pin: 1 }
       };
-      const node = {
+      draftNodes.push({
         id,
         kind,
         title: titles[kind] || 'Node',
         x,
         y,
         config: configs[kind] || {}
-      };
-      draftNodes.push(node);
+      });
       renderFlowCanvas();
       openNodeConfigModal(id);
     }
 
-    // -----------------------------------------------------------------------
-    // Node Configuration Popup Modal
-    // -----------------------------------------------------------------------
     function toggleTranslatorStatementField() {
       const mode = document.getElementById('nm-tr-mode').value;
       document.getElementById('nm-tr-statement-wrap').classList.toggle('hidden', mode !== 'statement');
+    }
+
+    function applyGpiDevicePreset(devId) {
+      const dev = devices.find(d => d.id === devId);
+      if (!dev) return;
+      document.getElementById('nm-gpi-host').value = dev.host;
+      document.getElementById('nm-gpi-port').value = dev.gpio_port;
+      document.getElementById('nm-gpi-low').value = dev.active_low ? 'true' : 'false';
+      const titleEl = document.getElementById('nm-title');
+      if (!titleEl.value || titleEl.value === 'GPI Input') {
+        titleEl.value = `${dev.name} GPI`;
+      }
+    }
+
+    function applySilenceDevicePreset(devId) {
+      const dev = devices.find(d => d.id === devId);
+      if (!dev || !dev.lw_channel) return;
+      document.getElementById('nm-sil-src').value = dev.lw_channel;
+      const titleEl = document.getElementById('nm-title');
+      if (!titleEl.value || titleEl.value === 'GPI Input') {
+        titleEl.value = `${dev.name} Silence`;
+      }
     }
 
     function openNodeConfigModal(nodeId) {
@@ -2571,6 +3101,13 @@ HTML_UI = """<!DOCTYPE html>
 
       if (node.kind === 'input') {
         document.getElementById('node-modal-title').textContent = 'CONFIGURE INPUT (STARTPOINT)';
+        const gpiPresetSel = document.getElementById('nm-gpi-device-preset');
+        gpiPresetSel.innerHTML = `<option value="">-- MANUAL IP / PORT ENTRY --</option>` +
+          devices.map(d => `<option value="${d.id}">${d.name} (${d.host} &bull; PORT ${d.gpio_port})</option>`).join('');
+        const silPresetSel = document.getElementById('nm-sil-device-preset');
+        silPresetSel.innerHTML = `<option value="">-- MANUAL LIVEWIRE CHANNEL / MULTICAST --</option>` +
+          devices.filter(d => d.lw_channel).map(d => `<option value="${d.id}">${d.name} (STREAM ${d.lw_channel})</option>`).join('');
+
         document.getElementById('nm-in-source').value = node.config.source_type || 'gpi';
         document.getElementById('nm-gpi-host').value = node.config.host || '';
         document.getElementById('nm-gpi-port').value = node.config.gpi_port || '1';
@@ -2614,16 +3151,18 @@ HTML_UI = """<!DOCTYPE html>
       } else if (node.kind === 'output') {
         document.getElementById('node-modal-title').textContent = 'CONFIGURE OUTPUT (ENDPOINT)';
         const devSel = document.getElementById('nm-out-device');
-        devSel.innerHTML = devices.map(d => `<option value="${d.id}">${d.name} (${d.device_type === 'titus_bpl' ? 'ON AIR LIGHT' : 'LITT'})</option>`).join('');
+        devSel.innerHTML = devices.map(d => {
+          const tag = d.device_type === 'titus_bpl' ? 'ON AIR LIGHT' : (d.device_type === 'axia_node' ? 'AXIA CONSOLE/XNODE' : 'LITT');
+          return `<option value="${d.id}">${d.name} (${tag})</option>`;
+        }).join('');
         if (devices.some(d => d.id === node.config.device_id)) {
           devSel.value = node.config.device_id;
         }
         document.getElementById('nm-out-segment').value = node.config.segment || 'red';
         document.getElementById('nm-out-pattern').value = node.config.pattern || 'solid';
-
+        document.getElementById('nm-out-node-pin').value = node.config.gpo_pin || 1;
         const bplSel = document.getElementById('nm-out-bpl-mode');
         bplSel.innerHTML = Object.entries(ONAIR85_MODES)
-          .filter(([k]) => k !== 'off')
           .map(([k, v]) => `<option value="${k}">${v.label.toUpperCase()}</option>`)
           .join('');
         bplSel.value = node.config.bpl_mode || 'steady_on';
@@ -2644,8 +3183,10 @@ HTML_UI = """<!DOCTYPE html>
       const devId = document.getElementById('nm-out-device').value;
       const dev = devices.find(d => d.id === devId);
       const isBpl = dev && dev.device_type === 'titus_bpl';
-      document.getElementById('nm-out-litt-wrap').classList.toggle('hidden', isBpl);
+      const isNode = dev && dev.device_type === 'axia_node';
+      document.getElementById('nm-out-litt-wrap').classList.toggle('hidden', isBpl || isNode);
       document.getElementById('nm-out-bpl-wrap').classList.toggle('hidden', !isBpl);
+      document.getElementById('nm-out-node-wrap').classList.toggle('hidden', !isNode);
     }
 
     function closeNodeModal() {
@@ -2695,7 +3236,8 @@ HTML_UI = """<!DOCTYPE html>
           device_id: document.getElementById('nm-out-device').value,
           segment: document.getElementById('nm-out-segment').value,
           pattern: document.getElementById('nm-out-pattern').value,
-          bpl_mode: document.getElementById('nm-out-bpl-mode').value
+          bpl_mode: document.getElementById('nm-out-bpl-mode').value,
+          gpo_pin: parseInt(document.getElementById('nm-out-node-pin').value, 10) || 1
         };
       }
 
@@ -2891,9 +3433,12 @@ HTML_UI = """<!DOCTYPE html>
         } else {
           const dev = devices.find(d => d.id === node.config.device_id);
           const isBpl = dev && dev.device_type === 'titus_bpl';
+          const isNode = dev && dev.device_type === 'axia_node';
           const desc = isBpl
             ? `ON AIR LIGHT: ${(node.config.bpl_mode || 'steady_on').toUpperCase()}`
-            : `${(node.config.segment || 'red').toUpperCase()} &bull; ${(node.config.pattern || 'solid').toUpperCase()}`;
+            : (isNode
+              ? `${dev.name}: GPO PIN ${node.config.gpo_pin || 1}`
+              : `${(node.config.segment || 'red').toUpperCase()} &bull; ${(node.config.pattern || 'solid').toUpperCase()}`);
           bodyContent = `<span class="truncate text-center flex-1 text-zinc-400">${desc}</span>`;
         }
 
