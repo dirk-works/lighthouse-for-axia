@@ -2147,36 +2147,52 @@ HTML_UI = r"""<!DOCTYPE html>
       });
     }
 
+    function applyServerState(msg) {
+      devices = msg.devices || [];
+      flows = msg.flows || [];
+      patchViews = msg.patch_views || patchViews;
+      memorySlots = msg.memory_slots || [];
+      timers = msg.timers || [];
+      schedResources = msg.sched_resources || [];
+      schedTemplates = msg.sched_templates || [];
+      schedCalendars = msg.sched_calendars || [];
+      syslogCfg = msg.syslog || syslogCfg;
+      eventLogs = msg.logs || [];
+      document.getElementById('syslog-enabled').checked = !!syslogCfg.enabled;
+      if (document.activeElement.id !== 'syslog-host') document.getElementById('syslog-host').value = syslogCfg.host || '';
+      if (document.activeElement.id !== 'syslog-port') document.getElementById('syslog-port').value = syslogCfg.port || 514;
+      updateHeaderLiveStats();
+      renderDevicesMonitor();
+      renderSavedFlowsList();
+      renderRegisteredDevicesList();
+      renderEventLogs();
+      if (!document.getElementById('memory-modal').classList.contains('hidden')) renderMemorySlotsList();
+      if (!document.getElementById('timers-modal').classList.contains('hidden')) {
+        renderTimersList();
+        renderSchedResourcesList();
+        renderSchedTemplatesList();
+      }
+    }
+
+    async function refreshStateFromApi() {
+      try {
+        const res = await fetch('/api/state');
+        if (res.ok) {
+          const data = await res.json();
+          applyServerState(data);
+        }
+      } catch (err) {
+        console.warn('State refresh failed:', err);
+      }
+    }
+
     function connectWebSocket() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${location.host}/ws`);
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'state') {
-          devices = msg.devices || [];
-          flows = msg.flows || [];
-          patchViews = msg.patch_views || patchViews;
-          memorySlots = msg.memory_slots || [];
-          timers = msg.timers || [];
-          schedResources = msg.sched_resources || [];
-          schedTemplates = msg.sched_templates || [];
-          schedCalendars = msg.sched_calendars || [];
-          syslogCfg = msg.syslog || syslogCfg;
-          eventLogs = msg.logs || [];
-          document.getElementById('syslog-enabled').checked = !!syslogCfg.enabled;
-          if (document.activeElement.id !== 'syslog-host') document.getElementById('syslog-host').value = syslogCfg.host || '';
-          if (document.activeElement.id !== 'syslog-port') document.getElementById('syslog-port').value = syslogCfg.port || 514;
-          updateHeaderLiveStats();
-          renderDevicesMonitor();
-          renderSavedFlowsList();
-          renderRegisteredDevicesList();
-          renderEventLogs();
-          if (!document.getElementById('memory-modal').classList.contains('hidden')) renderMemorySlotsList();
-          if (!document.getElementById('timers-modal').classList.contains('hidden')) {
-            renderTimersList();
-            renderSchedResourcesList();
-            renderSchedTemplatesList();
-          }
+          applyServerState(msg);
         }
       };
       ws.onclose = () => setTimeout(connectWebSocket, 2000);
@@ -2335,11 +2351,13 @@ HTML_UI = r"""<!DOCTYPE html>
       });
       if (!res.ok) return showToast('Failed saving device.', true);
       closeDeviceModal();
+      await refreshStateFromApi();
       showToast(`Saved device "${payload.name}".`);
     }
 
     async function deleteDevice(id) {
       await fetch(`/api/devices/${id}`, { method: 'DELETE' });
+      await refreshStateFromApi();
       showToast('Device removed.');
     }
 
@@ -2361,6 +2379,7 @@ HTML_UI = r"""<!DOCTYPE html>
       await fetch('/api/patch-views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: clean }) });
       activePatchView = clean;
       closeNewViewModal();
+      await refreshStateFromApi();
       showToast(`Created View folder "${clean}".`);
     }
 
@@ -2384,10 +2403,14 @@ HTML_UI = r"""<!DOCTYPE html>
 
     async function toggleFlowEnabled(id) {
       const f = flows.find(x => x.id === id);
-      if (f) await fetch(`/api/flows/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !f.enabled }) });
+      if (f) {
+        await fetch(`/api/flows/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !f.enabled }) });
+        await refreshStateFromApi();
+      }
     }
     async function deleteSavedFlow(id) {
       await fetch(`/api/flows/${id}`, { method: 'DELETE' });
+      await refreshStateFromApi();
       showToast('Patch deleted.');
     }
 
@@ -2435,6 +2458,7 @@ HTML_UI = r"""<!DOCTYPE html>
         body: JSON.stringify(payload)
       });
       closeFlowEditor();
+      await refreshStateFromApi();
       showToast(`Saved & applied patch "${payload.name}".`);
     }
 
@@ -2804,8 +2828,28 @@ HTML_UI = r"""<!DOCTYPE html>
     function renderMemorySlotsList() {
       document.getElementById('memory-slots-list').innerHTML = memorySlots.map(s => `<div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
         <div><span class="font-bold text-zinc-100">${s.name}</span> <span class="text-[9px] px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-amber-300 uppercase">${s.type}</span> <span class="text-[9px] text-zinc-500">[${s.startup_state || 'LastKnown'}]</span><div class="text-[10px] text-zinc-400">SlotValue: <span class="text-emerald-400 font-bold">${s.value}</span></div></div>
-        <div class="flex gap-1.5"><button onclick="fetch('/api/memory-slots/${s.id}/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'trigger'})})" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-amber-300 font-bold text-[10px]">TRIGGER</button><button onclick="fetch('/api/memory-slots/${s.id}',{method:'DELETE'})" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
+        <div class="flex gap-1.5"><button onclick="fetch('/api/memory-slots/${s.id}/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'trigger'})}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-amber-300 font-bold text-[10px]">TRIGGER</button><button onclick="fetch('/api/memory-slots/${s.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
       </div>`).join('');
+    }
+    async function createMemorySlot(e) {
+      e.preventDefault();
+      await fetch('/api/memory-slots', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        type: document.getElementById('new-mem-slot-type').value,
+        name: document.getElementById('new-mem-slot-name').value.trim(),
+        value: document.getElementById('new-mem-slot-val').value.trim(),
+        startup_state: document.getElementById('new-mem-startup-state').value,
+        startup_value: document.getElementById('new-mem-startup-val').value.trim(),
+        sap_device_id: document.getElementById('new-mem-sap-dev').value,
+        sap_prop: document.getElementById('new-mem-sap-prop').value,
+        range: document.getElementById('new-mem-range').value.trim(),
+        loop_action: document.getElementById('new-mem-loop').value,
+        included_slots: document.getElementById('new-mem-included').value.trim(),
+        pattern: document.getElementById('new-mem-pattern').value.trim(),
+        ts_format: document.getElementById('new-mem-ts-format').value,
+        persistent: document.getElementById('new-mem-persistent').checked
+      }) });
+      document.getElementById('new-mem-slot-name').value = '';
+      await refreshStateFromApi();
     }
     async function createMemorySlot(e) {
       e.preventDefault();
@@ -2863,7 +2907,7 @@ HTML_UI = r"""<!DOCTYPE html>
     function renderTimersList() {
       document.getElementById('timers-list').innerHTML = timers.map(t => `<div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
         <div><span class="font-bold text-zinc-100">${t.name}</span> <span class="text-[9px] px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-cyan-300 uppercase">${t.timer_type}</span><div class="text-[10px] text-zinc-400">Elapsed: <span class="${t.elapsed ? 'text-emerald-400 font-bold' : ''}">${t.elapsed ? 'True' : 'False'}</span></div></div>
-        <div class="flex gap-1.5"><button onclick="fetch('/api/timers/${t.id}',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:${!t.enabled}})})" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-200 font-bold text-[10px]">${t.enabled ? 'DISABLE' : 'ENABLE'}</button><button onclick="fetch('/api/timers/${t.id}',{method:'DELETE'})" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
+        <div class="flex gap-1.5"><button onclick="fetch('/api/timers/${t.id}',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:${!t.enabled}})}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-200 font-bold text-[10px]">${t.enabled ? 'DISABLE' : 'ENABLE'}</button><button onclick="fetch('/api/timers/${t.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
       </div>`).join('');
     }
     async function createTimer(e) {
@@ -2882,13 +2926,14 @@ HTML_UI = r"""<!DOCTYPE html>
         enabled: document.getElementById('new-timer-enabled').checked
       }) });
       document.getElementById('new-timer-name').value = '';
+      await refreshStateFromApi();
     }
 
     function renderSchedResourcesList() {
       document.getElementById('sched-resources-list').innerHTML = schedResources.map(r => `
         <div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
           <div class="flex items-center gap-2"><span class="w-3 h-3 rounded" style="background:${r.color}"></span><div><div class="font-bold text-zinc-100">${r.name}</div><div class="text-[10px] text-zinc-400">${r.description || ''}</div></div></div>
-          <button onclick="fetch('/api/sched/resources/${r.id}',{method:'DELETE'})" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
+          <button onclick="fetch('/api/sched/resources/${r.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
         </div>
       `).join('');
     }
@@ -2904,6 +2949,7 @@ HTML_UI = r"""<!DOCTYPE html>
         end_value: document.getElementById('res-end-val').value.trim()
       }) });
       document.getElementById('res-name').value = '';
+      await refreshStateFromApi();
     }
 
     function renderSchedTemplatesList() {
@@ -2912,7 +2958,7 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="flex items-center gap-2"><span class="w-3 h-3 rounded" style="background:${t.color}"></span><div><div class="font-bold text-zinc-100">${t.name} <span class="text-[9px] text-cyan-300">[${t.timer_type.toUpperCase()} &bull; ${t.duration}]</span></div><div class="text-[10px] text-zinc-400">Start Val: ${t.start_val_by_res ? '&lt;AssignedByResource&gt;' : (t.start_value || '—')} &bull; End Val: ${t.end_val_by_res ? '&lt;AssignedByResource&gt;' : (t.end_value || '—')}</div></div></div>
           <div class="flex items-center gap-1.5">
             <button onclick="editSchedTemplate('${t.id}')" class="px-2 py-1 rounded bg-sky-950/70 border border-sky-800 text-sky-300 text-[10px] font-bold">EDIT</button>
-            <button onclick="fetch('/api/sched/templates/${t.id}',{method:'DELETE'})" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
+            <button onclick="fetch('/api/sched/templates/${t.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
           </div>
         </div>
       `).join('');
@@ -2969,6 +3015,7 @@ HTML_UI = r"""<!DOCTYPE html>
         body: JSON.stringify(payload)
       });
       resetSchedTemplateForm();
+      await refreshStateFromApi();
       showToast(editId ? `Updated template "${payload.name}".` : `Created template "${payload.name}".`);
     }
     async function createSchedTemplate(e) {
@@ -3043,6 +3090,7 @@ HTML_UI = r"""<!DOCTYPE html>
         await fetch('/api/timers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ev) });
       }
       pendingCalendarEvents = [];
+      await refreshStateFromApi();
       showToast('Applied scheduled Resource Events to PULSEGRID Timer Engine.');
       renderCalendarWorkspace();
     }
@@ -3109,11 +3157,13 @@ HTML_UI = r"""<!DOCTYPE html>
         host: document.getElementById('syslog-host').value.trim(),
         port: parseInt(document.getElementById('syslog-port').value, 10) || 514
       }) });
+      await refreshStateFromApi();
       showToast('Syslog settings saved.');
     }
-    async function sendTestSyslog() { await fetch('/api/syslog/test', { method: 'POST' }); showToast('Test syslog packet sent.'); }
-    async function clearEventLogs() { await fetch('/api/logs', { method: 'DELETE' }); showToast('Logs cleared.'); }
+    async function sendTestSyslog() { await fetch('/api/syslog/test', { method: 'POST' }); await refreshStateFromApi(); showToast('Test syslog packet sent.'); }
+    async function clearEventLogs() { await fetch('/api/logs', { method: 'DELETE' }); await refreshStateFromApi(); showToast('Logs cleared.'); }
 
+    refreshStateFromApi();
     connectWebSocket();
   </script>
 </body>
