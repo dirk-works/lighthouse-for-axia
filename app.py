@@ -198,6 +198,103 @@ class LwrpManager:
                 writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD FACH\r\nADD LVL\r\nSRC\r\nDST\r\nFACH\r\n")
                 await writer.drain()
                 self.last_gpo_mask = {k: v for k, v in self.last_gpo_mask.items() if k[0] != dev_id}
+
+                poll_task = asyncio.create_task(self._lvl_poll_loop(dev_id, writer))
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="ignore").strip()
+                        if line:
+                            await self._handle_lwrp_line(dev, line)
+                finally:
+                    poll_task.cancel()
+            except Exception as exc:
+                if dev.get("connected", True):
+                    dev["connected"] = False
+                    self.ctrl.logger.log("LWRP", f"Disconnected from {dev['name']} ({host}:{port}): {exc}", "WARN", self.ctrl.state.get("syslog"))
+            finally:
+                self.writers.pop(dev_id, None)
+                if writer:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+            await asyncio.sleep(4.0)
+
+    async def _lvl_poll_loop(self, dev_id: str, writer: asyncio.StreamWriter) -> None:
+        """Poll LWRP LVL meters for the matched SRC/DST port (or ports 1..8) over TCP 93."""
+        try:
+            while True:
+                dev = next((d for d in self.ctrl.state.get("devices", []) if d["id"] == dev_id), None)
+                if dev and dev.get("enable_audio"):
+                    target_cmd = dev.get("_lwrp_lvl_cmd")
+                    if target_cmd:
+                        writer.write(f"{target_cmd}\r\n".encode("utf-8"))
+                    else:
+                        cmds = ["SRC", "DST"]
+                        for ch in range(1, 9):
+                            cmds.append(f"LVL SRC {ch}")
+                            cmds.append(f"LVL DST {ch}")
+                        writer.write(("\r\n".join(cmds) + "\r\n").encode("utf-8"))
+                    await writer.drain()
+                await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def _handle_lwrp_line(self, dev: Dict[str, Any], line: str) -> None:
+        # Parse GPI <port> <5-char mask> (e.g., GPI 1 lHHHH)
+        m_gpi = re.match(r"^GPI\s+(\S+)\s+([lLhHxX]{5})", line)
+        if m_gpi:
+            port_str, mask = m_gpi.group(1), m_gpi.group(2)
+            active_low = dev.get("active_low", True)
+            gpi_states = dev.setdefault("gpi_states", {str(i): False for i in range(1, 6)})
+            for idx, ch in enumerate(mask, start=1):
+                is_active = (ch == "l") if active_low else (ch == "H")
+                gpi_states[str(idx)] = is_active
+            self.ctrl.gpi_cache[(dev["host"], str(port_str))] = {i: gpi_states[str(i)] for i in range(1, 6)}
+            await self.ctrl.evaluate_and_apply()
+            return
+
+        # Parse Console Fader state: FACH <ch> ... ON_State:ON / ON_State:OFF
+        m_fach = re.match(r"^FACH\s+(\d+)\b(.*)$", line, re.IGNORECASE)
+        if m_fach:
+            ch_num = int(m_fach.group(1))
+            rest = m_fach.group(2)
+            m_on = re.search(r"\b(?:ON_State|STATE)\s*:\s*(ON|OFF|1|0|TRUE|FALSE)\b", rest, re.IGNORECASE)
+            if m_on:
+                is_on = m_on.group(1).upper() in ("ON", "1", "TRUE")
+                host_faders = self.ctrl.fader_cache.setdefault(dev["host"], {})
+                if host_faders.get(ch_num) != is_on:
+                    host_faders[ch_num] = is_on
+                    await self.ctrl.evaluate_and_apply()
+            return
+
+        # Map Livewire channel (e.g. 18114 or 239.192.70.194) to xNode SRC/DST port number
+        m_port = re.match(r"^(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
+        if m_port and dev.get("lw_channel"):
+            direction = m_port.group(1).upper()
+            port_num = m_port.group(2)
+            rest = m_port.group(3)
+            wanted_ch = str(dev.get("lw_channel", "")).strip()
+            wanted_mcast = livewire_channel_to_multicast(wanted_ch) or ""
+            matched_ch = wanted_ch and (
+                re.search(rf"\b(?:LWCH|CH|RTPA)\s*[:=]\s*\"?{re.escape(wanted_ch)}\b", rest, re.IGNORECASE)
+                or f":{wanted_ch}" in rest
+                or f" {wanted_ch}" in rest
+            )
+            matched_ip = wanted_mcast and (wanted_mcast in rest)
+            if matched_ch or matched_ip:
+                if dev.get("_lwrp_lvl_cmd") != f"LVL {direction} {port_num}":
+                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Mapped CH {wanted_ch} ({wanted_mcast}) -> {direction} {port_num}", "INFO", self.ctrl.state.get("syslog"))
+                dev["_lwrp_lvl_cmd"] = f"LVL {direction} {port_num}"
+                dev["_lwrp_matched_dir"] = direction
+                dev["_lwrp_matched_port"] = port_num
+            return
+
         # Parse LWRP Audio Level: LVL SRC 4 PEAK_L:-142 PEAK_R:-138 or LVL SRC 4 L:-14.2 R:-13.8
         m_lvl = re.match(r"^LVL\s+(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
         if m_lvl:
@@ -213,7 +310,6 @@ class LwrpManager:
                 vals = []
                 for raw_v in db_matches:
                     v = float(raw_v)
-                    # Axia xNode LWRP LVL reports integer tenths of a dB (e.g. -85 => -8.5 dBFS, -142 => -14.2 dBFS)
                     if "." not in raw_v:
                         v = v / 10.0
                     vals.append(v)
