@@ -264,6 +264,23 @@ class LwrpManager:
                 gpi_states[str(idx)] = is_active
             self.ctrl.gpi_cache[(dev["host"], str(port_str))] = {i: gpi_states[str(i)] for i in range(1, 6)}
             await self.ctrl.evaluate_and_apply()
+            return
+
+        # Parse Console Fader state: FACH <ch> ... ON_State:ON / ON_State:OFF (or STATE:ON)
+        m_fach = re.match(r"^FACH\s+(\d+)\b(.*)$", line, re.IGNORECASE)
+        if m_fach:
+            ch_num = int(m_fach.group(1))
+            rest = m_fach.group(2)
+            m_on = re.search(r"(?:ON_State|STATE)\s*:\s*(ON|OFF|1|0|TRUE|FALSE)", rest, re.IGNORECASE)
+            if m_on:
+                is_on = m_on.group(1).upper() in ("ON", "1", "TRUE")
+                host_map = self.ctrl.fader_cache.setdefault(dev["host"], {})
+                if host_map.get(ch_num) != is_on:
+                    host_map[ch_num] = is_on
+                    self.ctrl.logger.log("LWRP", f"[{dev['name']}] Fader #{ch_num} ON_State -> {'ON' if is_on else 'OFF'}", "INFO", self.ctrl.state.get("syslog"))
+                    await self.ctrl.evaluate_and_apply()
+            return
+
         # Map Livewire channel (e.g. 18114) to xNode SRC/DST port number from SRC/DST responses
         m_port = re.match(r"^(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
         if m_port and dev.get("lw_channel"):
@@ -272,6 +289,8 @@ class LwrpManager:
             rest = m_port.group(3)
             wanted_ch = str(dev.get("lw_channel", "")).strip()
             if wanted_ch and (re.search(rf"\b(?:LWCH|CH|RTPA)\s*[:=]\s*\"?{re.escape(wanted_ch)}\b", rest, re.IGNORECASE) or f":{wanted_ch}" in rest or f" {wanted_ch}" in rest):
+                if dev.get("_lwrp_lvl_cmd") != f"LVL {direction} {port_num}":
+                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Mapped Livewire CH {wanted_ch} -> {direction} {port_num}", "INFO", self.ctrl.state.get("syslog"))
                 dev["_lwrp_lvl_cmd"] = f"LVL {direction} {port_num}"
                 dev["_lwrp_matched_dir"] = direction
                 dev["_lwrp_matched_port"] = port_num
@@ -297,7 +316,6 @@ class LwrpManager:
                     vals.append(v)
                 peak_db = max(vals)
                 if not matched_dir and peak_db <= -59.5 and dev.get("audio_db", -60.0) > -59.5:
-                    # Don't let silent unmapped ports overwrite an active port before channel lock
                     return
                 peak_db = max(-60.0, min(0.0, peak_db))
                 dev["audio_db"] = round(peak_db, 1)
@@ -368,8 +386,18 @@ class LivewireAudioMonitor:
         if not mcast_ip:
             return
         sock = None
+        logged_first_pkt = False
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except Exception:
+                    pass
+            # Bind to Livewire Standard Stream RTP UDP port 5004 so multicast packets are delivered
+            sock.bind(("0.0.0.0", 5004))
+
             # Join multicast on the Livewire NIC and all local IPv4 interfaces
             iface_ips = {"0.0.0.0"}
             if ref_host:
@@ -412,10 +440,13 @@ class LivewireAudioMonitor:
                             db = max(-60.0, min(0.0, round(db, 1)))
                             self.stream_levels[stream_key] = db
                             self.last_packet_ts[stream_key] = time.monotonic()
+                            if not logged_first_pkt:
+                                logged_first_pkt = True
+                                self.ctrl.logger.log("AUDIO", f"Receiving Livewire RTP audio stream {stream_key} ({mcast_ip}:5004) -> {db} dBFS", "INFO", self.ctrl.state.get("syslog"))
         except asyncio.CancelledError:
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            self.ctrl.logger.log("AUDIO", f"Livewire RTP listener error for {stream_key} ({mcast_ip}:5004): {exc}", "WARN", self.ctrl.state.get("syslog"))
         finally:
             if sock:
                 try:
