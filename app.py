@@ -308,7 +308,8 @@ class LwrpManager:
                 vals = []
                 for raw_v in db_matches:
                     v = float(raw_v)
-                    if v < -120.0:
+                    # Axia xNode LWRP LVL reports levels as integer tenths of a dB (e.g. -85 => -8.5 dBFS, -142 => -14.2 dBFS)
+                    if "." not in raw_v:
                         v = v / 10.0
                     vals.append(v)
                 peak_db = max(vals)
@@ -317,7 +318,7 @@ class LwrpManager:
                 peak_db = max(-60.0, min(0.0, peak_db))
                 if not dev.get("_logged_first_lvl"):
                     dev["_logged_first_lvl"] = True
-                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Receiving LWRP LVL ({direction} {port_num}): {round(peak_db, 1)} dBFS", "INFO", self.ctrl.state.get("syslog"))
+                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Receiving LWRP LVL ({direction} {port_num}): {round(peak_db, 1)} dBFS (raw: {rest.strip()})", "INFO", self.ctrl.state.get("syslog"))
                 dev["audio_db"] = round(peak_db, 1)
                 dev["_last_lwrp_lvl_ts"] = time.monotonic()
 
@@ -418,19 +419,25 @@ class LivewireAudioMonitor:
             loop = asyncio.get_running_loop()
 
             while True:
-                data = await loop.sock_recv(sock, 2048)
-                # Standard RTP header is 12 bytes; Livewire 24-bit PCM samples follow
+                data, _ = await loop.sock_recvfrom(sock, 2048)
+                # Standard RTP header is 12 bytes + CSRC (4*CC) + optional extension header
                 if len(data) > 24:
-                    payload = data[12:]
+                    b0 = data[0]
+                    cc = b0 & 0x0F
+                    has_ext = bool(b0 & 0x10)
+                    offset = 12 + (cc * 4)
+                    if has_ext and len(data) >= offset + 4:
+                        ext_len = struct.unpack("!H", data[offset + 2:offset + 4])[0]
+                        offset += 4 + (ext_len * 4)
+                    payload = data[offset:]
                     sample_count = len(payload) // 3
                     if sample_count > 0:
                         sq_sum = 0.0
                         step = max(1, sample_count // 48)
                         used = 0
                         for i in range(0, sample_count * 3 - 2, step * 3):
-                            raw24 = (payload[i] << 16) | (payload[i + 1] << 8) | payload[i + 2]
-                            if raw24 & 0x800000:
-                                raw24 -= 0x1000000
+                            # Big-endian signed 24-bit PCM sample
+                            raw24 = struct.unpack(">i", (b"\xff" if payload[i] & 0x80 else b"\x00") + payload[i:i + 3])[0]
                             norm = raw24 / 8388608.0
                             sq_sum += norm * norm
                             used += 1
@@ -456,12 +463,12 @@ class LivewireAudioMonitor:
 
     def get_stream_db(self, dev: Optional[Dict[str, Any]], stream_key: str) -> float:
         now = time.monotonic()
-        # 1) Livewire UDP multicast packets received within last 1.5s
-        if stream_key in self.last_packet_ts and (now - self.last_packet_ts[stream_key]) < 1.5:
-            return self.stream_levels.get(stream_key, -60.0)
-        # 2) Real-time LWRP LVL telemetry received over TCP port 93 within last 2.0s
+        # 1) Prefer real-time LWRP LVL telemetry over TCP port 93 when active
         if dev and (now - float(dev.get("_last_lwrp_lvl_ts", 0.0))) < 2.0:
             return float(dev.get("audio_db", -60.0))
+        # 2) Fallback to Livewire UDP multicast packets received within last 1.5s
+        if stream_key in self.last_packet_ts and (now - self.last_packet_ts[stream_key]) < 1.5:
+            return self.stream_levels.get(stream_key, -60.0)
         return -60.0
 
 
