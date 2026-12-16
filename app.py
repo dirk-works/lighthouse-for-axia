@@ -1130,7 +1130,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 # ---------------------------------------------------------------------------
 # Single-Page Web UI (Embedded HTML/CSS/JS)
 # ---------------------------------------------------------------------------
-INDEX_HTML = """<!DOCTYPE html>
+INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
