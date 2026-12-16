@@ -35,6 +35,8 @@ import logging
 import math
 import os
 import re
+import socket
+import struct
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -272,7 +274,7 @@ class LwrpManager:
     def sync_connections(self) -> None:
         hosts: Dict[str, int] = {}
         for d in store.devices:
-            if d.get("enable_gpio", True) and d.get("host"):
+            if d.get("host"):
                 hosts[d["host"]] = int(d.get("port", 93))
         for f in store.flows:
             for n in f.get("nodes", []):
@@ -349,9 +351,86 @@ class AudioMonitor:
     def __init__(self) -> None:
         self.channel_db: Dict[str, float] = {}
         self.silent_since: Dict[str, Optional[float]] = {}
+        self.tasks: Dict[str, asyncio.Task] = {}
+
+    @staticmethod
+    def _stream_to_multicast(stream_str: str) -> Optional[str]:
+        s = str(stream_str or "").strip()
+        if not s:
+            return None
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", s):
+            return s
+        if s.isdigit():
+            ch = int(s)
+            if 1 <= ch <= 65535:
+                return f"239.192.{(ch >> 8) & 0xFF}.{ch & 0xFF}"
+        return None
 
     def sync_streams(self) -> None:
-        pass
+        streams: Dict[str, str] = {}
+        for d in store.devices:
+            if d.get("enable_audio") and d.get("lw_channel"):
+                ch_key = str(d["lw_channel"]).strip()
+                mcast = self._stream_to_multicast(ch_key)
+                if mcast:
+                    streams[ch_key] = mcast
+        for f in store.flows:
+            for n in f.get("nodes", []):
+                cfg = n.get("config", {})
+                if n.get("kind") == "input" and cfg.get("source_type") == "silence" and cfg.get("sil_src"):
+                    ch_key = str(cfg["sil_src"]).strip()
+                    mcast = self._stream_to_multicast(ch_key)
+                    if mcast:
+                        streams[ch_key] = mcast
+
+        for ch_key in list(self.tasks.keys()):
+            if ch_key not in streams:
+                self.tasks[ch_key].cancel()
+                del self.tasks[ch_key]
+        for ch_key, mcast in streams.items():
+            if ch_key not in self.tasks or self.tasks[ch_key].done():
+                self.tasks[ch_key] = asyncio.create_task(self._listen_multicast(ch_key, mcast))
+
+    async def _listen_multicast(self, ch_key: str, mcast_ip: str) -> None:
+        loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", 5004))
+            mreq = struct.pack("4sl", socket.inet_aton(mcast_ip), socket.INADDR_ANY)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.setblocking(False)
+            store.add_log("AUDIO", f"Subscribed Livewire RTP stream {ch_key} ({mcast_ip}:5004)")
+            last_ui_push = 0.0
+            while True:
+                data = await loop.sock_recv(sock, 2048)
+                if len(data) <= 12:
+                    continue
+                payload = data[12:]
+                sample_count = len(payload) // 2
+                if sample_count <= 0:
+                    continue
+                samples = struct.unpack(f">{sample_count}h", payload[: sample_count * 2])
+                rms = math.sqrt(sum(s * s for s in samples) / sample_count)
+                db = 20.0 * math.log10(rms / 32768.0) if rms > 1.0 else -60.0
+                db = max(-60.0, min(0.0, db))
+                self.channel_db[ch_key] = db
+                for d in store.devices:
+                    if str(d.get("lw_channel", "")).strip() == ch_key:
+                        d["audio_db"] = round(db, 1)
+                now = time.time()
+                if now - last_ui_push >= 0.25:
+                    last_ui_push = now
+                    await evaluate_all_flows()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("Livewire RTP listener error (%s): %s", mcast_ip, exc)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
 class VxMonitor:
