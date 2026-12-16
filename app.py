@@ -194,8 +194,8 @@ class LwrpManager:
                 if not dev.get("connected"):
                     dev["connected"] = True
                     self.ctrl.logger.log("LWRP", f"Connected to {dev['name']} ({host}:{port})", "INFO", self.ctrl.state.get("syslog"))
-                # Authenticate & subscribe to GPI/GPO state changes + Console Faders + Source/Dest tables + Audio Levels
-                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD FACH\r\nADD LVL\r\nSRC\r\nDST\r\nFACH\r\n")
+                # Authenticate & subscribe to GPI/GPO state changes + Console Faders + Source/Dest tables + Audio Meters
+                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD FACH\r\nADD MTR\r\nADD LVL\r\nSRC\r\nDST\r\nFACH\r\n")
                 await writer.drain()
                 self.last_gpo_mask = {k: v for k, v in self.last_gpo_mask.items() if k[0] != dev_id}
 
@@ -224,19 +224,20 @@ class LwrpManager:
             await asyncio.sleep(4.0)
 
     async def _lvl_poll_loop(self, dev_id: str, writer: asyncio.StreamWriter) -> None:
-        """Poll LWRP LVL meters for the matched SRC/DST port (or ports 1..8) over TCP 93."""
+        """Poll LWRP MTR & LVL meters for the matched SRC/DST port (or ports 1..8) over TCP 93."""
         try:
             while True:
                 dev = next((d for d in self.ctrl.state.get("devices", []) if d["id"] == dev_id), None)
                 if dev and dev.get("enable_audio"):
-                    target_cmd = dev.get("_lwrp_lvl_cmd")
-                    if target_cmd:
-                        writer.write(f"{target_cmd}\r\n".encode("utf-8"))
+                    m_dir = dev.get("_lwrp_matched_dir")
+                    m_port = dev.get("_lwrp_matched_port")
+                    if m_dir and m_port:
+                        writer.write(f"MTR {m_dir} {m_port}\r\nLVL {m_dir} {m_port}\r\n".encode("utf-8"))
                     else:
                         cmds = ["SRC", "DST"]
                         for ch in range(1, 9):
+                            cmds.append(f"MTR SRC {ch}")
                             cmds.append(f"LVL SRC {ch}")
-                            cmds.append(f"LVL DST {ch}")
                         writer.write(("\r\n".join(cmds) + "\r\n").encode("utf-8"))
                     await writer.drain()
                 await asyncio.sleep(0.25)
@@ -288,15 +289,15 @@ class LwrpManager:
             )
             matched_ip = wanted_mcast and (wanted_mcast in rest)
             if matched_ch or matched_ip:
-                if dev.get("_lwrp_lvl_cmd") != f"LVL {direction} {port_num}":
+                if dev.get("_lwrp_lvl_cmd") != f"MTR {direction} {port_num}":
                     self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Mapped CH {wanted_ch} ({wanted_mcast}) -> {direction} {port_num}", "INFO", self.ctrl.state.get("syslog"))
-                dev["_lwrp_lvl_cmd"] = f"LVL {direction} {port_num}"
+                dev["_lwrp_lvl_cmd"] = f"MTR {direction} {port_num}"
                 dev["_lwrp_matched_dir"] = direction
                 dev["_lwrp_matched_port"] = port_num
             return
 
-        # Parse LWRP Audio Level: LVL SRC 4 PEAK_L:-142 PEAK_R:-138 or LVL SRC 4 L:-14.2 R:-13.8
-        m_lvl = re.match(r"^LVL\s+(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
+        # Parse LWRP Audio Meter: MTR SRC 4 PEAK_L:-142 PEAK_R:-138 or LVL SRC 4 L:-14.2 R:-13.8
+        m_lvl = re.match(r"^(?:MTR|LVL)\s+(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
         if m_lvl:
             direction = m_lvl.group(1).upper()
             port_num = m_lvl.group(2)
@@ -319,12 +320,12 @@ class LwrpManager:
                 peak_db = max(-60.0, min(0.0, peak_db))
                 if not dev.get("_logged_first_lvl"):
                     dev["_logged_first_lvl"] = True
-                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Receiving LWRP LVL ({direction} {port_num}): {round(peak_db, 1)} dBFS ({rest.strip()})", "INFO", self.ctrl.state.get("syslog"))
+                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Receiving LWRP Meter ({direction} {port_num}): {round(peak_db, 1)} dBFS ({rest.strip()})", "INFO", self.ctrl.state.get("syslog"))
                 dev["audio_db"] = round(peak_db, 1)
                 dev["_last_lwrp_lvl_ts"] = time.monotonic()
             elif not dev.get("_logged_unparsed_lvl"):
                 dev["_logged_unparsed_lvl"] = True
-                self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Raw LWRP LVL line: {line}", "INFO", self.ctrl.state.get("syslog"))
+                self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Raw LWRP Meter line: {line}", "INFO", self.ctrl.state.get("syslog"))
             return
 
     async def set_gpo_pins(self, dev: Dict[str, Any], desired_pins: Dict[int, bool]) -> None:
@@ -367,9 +368,13 @@ class _LivewireRtpProtocol(asyncio.DatagramProtocol):
         self.logged_first = False
 
     def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
-        if len(data) <= 24:
+        if len(data) < 60:
             return
         b0 = data[0]
+        pt = data[1] & 0x7F
+        # Ignore Livewire clock/control packets (PT 100/101/etc.); only meter audio RTP payloads (PT 96-99, 10, 11)
+        if pt not in (10, 11, 96, 97, 98, 99):
+            return
         cc = b0 & 0x0F
         has_ext = bool(b0 & 0x10)
         offset = 12 + (cc * 4)
@@ -394,9 +399,9 @@ class _LivewireRtpProtocol(asyncio.DatagramProtocol):
             db = max(-60.0, min(0.0, round(db, 1)))
             self.monitor.stream_levels[self.stream_key] = db
             self.monitor.last_packet_ts[self.stream_key] = time.monotonic()
-            if not self.logged_first:
+            if not self.logged_first and db > -59.5:
                 self.logged_first = True
-                self.monitor.ctrl.logger.log("AUDIO", f"Receiving Livewire RTP stream {self.stream_key} ({self.mcast_ip}:5004) -> {db} dBFS", "INFO", self.monitor.ctrl.state.get("syslog"))
+                self.monitor.ctrl.logger.log("AUDIO", f"Receiving Livewire RTP audio {self.stream_key} ({self.mcast_ip}:5004) -> {db} dBFS", "INFO", self.monitor.ctrl.state.get("syslog"))
 
 
 class LivewireAudioMonitor:
