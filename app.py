@@ -8,14 +8,15 @@ Controls:
   3. Axia xNodes & Consoles (Quasar / Fusion / IQx) for GPIO and Livewire Audio
 
 Features:
-  - Pathfinder-Compatible Patchbay Engine:
+  - Lighthouse Patchbay Engine:
       * Start Points (GPIO PinState, Telos VX Call State, Audio Silence Sensor,
         Memory Slot Value, Timer Elapsed/Active Window)
       * List Translators (ordered switch-case rules, * wildcards, <NoChange>,
         Regex.IsMatch, Skip startup state, Recursion protection)
       * Combiners (AND, OR, NAND, NOR, XOR, XNOR, NOT, PASSTHRU, RELAY,
         EQUALITY, and millisecond DELAY with reset/cancel/clear options)
-      * Memory Slots (Latching, Standard, Numeric, String Builder, Timestamp)
+      * Memory Slots (Latching, Standard, Numeric, String Builder, Timestamp,
+        Property Slot, Array Group)
       * Timers (Day-of-Week recurring schedules, Interval ms, Date/Time)
       * End Points (Litt Segments, On-Air Light patterns, Console/xNode GPO,
         Memory Slot actions, Timer control actions, native Swap toggle)
@@ -33,7 +34,7 @@ import socket
 import struct
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -53,527 +54,7 @@ STATE_FILE = os.path.join(DATA_DIR, "lighthouse_state.json")
 app = FastAPI(title="Lighthouse Broadcast Signal Controller", version="3.2.0")
 
 # ---------------------------------------------------------------------------
-# Hardware Constants & Pattern Definitions
-# ---------------------------------------------------------------------------
-ONAIR85_MODES: Dict[str, Dict[str, Any]] = {
-    "off":             {"label": "Off (Standby)",   "mask": [False, False, False, False]},
-    "steady_on":       {"label": "Steady On",       "mask": [True,  False, False, False]},
-    "flashing":        {"label": "Flashing",        "mask": [False, True,  False, False]},
-    "triple_flash":    {"label": "Triple Flash",    "mask": [True,  True,  False, False]},
-    "fast_flash":      {"label": "Fast Flash",      "mask": [False, False, True,  False]},
-    "triple_strobe":   {"label": "Triple Strobe",   "mask": [True,  False, True,  False]},
-    "half_brightness": {"label": "Half Brightness", "mask": [False, True,  True,  False]},
-    "quarter_bright":  {"label": "25% Brightness",  "mask": [True,  True,  True,  False]},
-    "pulse":           {"label": "Pulse",           "mask": [False, False, False, True]},
-    "heartbeat":       {"label": "Heartbeat",       "mask": [True,  False, False, True]},
-    "double_pulse":    {"label": "Double Pulse",    "mask": [False, True,  False, True]},
-    "around_world":    {"label": "Around the World","mask": [True,  True,  False, True]},
-    "slow_flash":      {"label": "Slow Flash",      "mask": [False, False, True,  True]},
-    "blink":           {"label": "Blink",           "mask": [True,  False, True,  True]},
-    "crazy_flash":     {"label": "Crazy Flash",     "mask": [False, True,  True,  True]},
-    "sos":             {"label": "SOS",             "mask": [True,  True,  True,  True]},
-}
-
-LITT_SEGMENTS = ["red", "yellow", "green", "blue", "white"]
-
-
-def parse_logic_port_number(port_str: Any) -> int:
-    """Extract numeric Axia GPIO/Logic port (1..N) from '1', 'LP-1', etc."""
-    s = str(port_str or "1").strip()
-    m = re.search(r"(\d+)", s)
-    return max(1, int(m.group(1))) if m else 1
-
-
-def lw_channel_to_multicast(channel_or_ip: str) -> str:
-    """Convert Livewire channel number (1..32767) to RTP multicast 239.192.x.y."""
-    val = str(channel_or_ip or "").strip()
-    if "." in val:
-        return val
-    try:
-        ch = int(val)
-        if 1 <= ch <= 32767:
-            return f"239.192.{(ch >> 8) & 0xFF}.{ch & 0xFF}"
-    except ValueError:
-        pass
-    return "239.192.0.1"
-
-
-def format_lwrp_gpo_command(port_num: int, pin_states: Dict[int, bool], active_low: bool = True) -> str:
-    """
-    Build official Axia LWRP GPO output command:
-      GPO <port> <p1><p2><p3><p4><p5>\\r\\n
-    where 'l' = Low (Active when active_low=True) and 'H' = High (Inactive).
-    """
-    chars = []
-    for pin in range(1, 6):
-        is_on = bool(pin_states.get(pin, False))
-        if active_low:
-            chars.append("l" if is_on else "H")
-        else:
-            chars.append("h" if is_on else "L")
-    return f"GPO {port_num} {''.join(chars)}\r\n"
-
-
-# ---------------------------------------------------------------------------
-# WebSocket Connection Manager
-# ---------------------------------------------------------------------------
-class ConnectionManager:
-    def __init__(self) -> None:
-        self.active: Set[WebSocket] = set()
-
-    async def connect(self, ws: WebSocket) -> None:
-        await ws.accept()
-        self.active.add(ws)
-
-    def disconnect(self, ws: WebSocket) -> None:
-        self.active.discard(ws)
-
-    async def broadcast(self, payload: Dict[str, Any]) -> None:
-        if not self.active:
-            return
-        msg = json.dumps(payload)
-        dead: List[WebSocket] = []
-        for ws in list(self.active):
-            try:
-                await ws.send_text(msg)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.active.discard(ws)
-
-
-ws_manager = ConnectionManager()
-
-
-# ---------------------------------------------------------------------------
-# Persistent State & Event Logging + UDP Syslog
-# ---------------------------------------------------------------------------
-class StateStore:
-    def __init__(self) -> None:
-        self.devices: List[Dict[str, Any]] = []
-        self.flows: List[Dict[str, Any]] = []
-        self.patch_views: List[str] = ["All Patches", "Studios", "On-Air Tallies"]
-        self.memory_slots: List[Dict[str, Any]] = []
-        self.timers: List[Dict[str, Any]] = []
-        self.syslog: Dict[str, Any] = {"enabled": False, "host": "", "port": 514}
-        self.logs: List[Dict[str, Any]] = []
-        self.load()
-
-    def load(self) -> None:
-        if os.path.exists(STATE_FILE):
-            try:
-                with open(STATE_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                self.devices = data.get("devices", [])
-                self.flows = data.get("flows", [])
-                self.patch_views = data.get("patch_views", ["All Patches", "Studios", "On-Air Tallies"])
-                self.memory_slots = data.get("memory_slots", [])
-                self.timers = data.get("timers", [])
-                self.syslog = data.get("syslog", {"enabled": False, "host": "", "port": 514})
-                for dev in self.devices:
-                    dev["connected"] = False
-                    dev["segment_states"] = {s: False for s in LITT_SEGMENTS}
-                    dev["pin_states"] = {str(p): False for p in range(1, 6)}
-                    dev["gpi_states"] = {str(p): False for p in range(1, 6)}
-                    dev["onair85_mode"] = "off"
-                    dev["sign_active"] = False
-                    dev["audio_db"] = -60.0
-                for slot in self.memory_slots:
-                    if not slot.get("persistent", True):
-                        slot["value"] = False if slot.get("type") == "latching" else ""
-                for tmr in self.timers:
-                    tmr["elapsed"] = False
-                    tmr["elapsed_end"] = False
-                return
-            except Exception as exc:
-                logger.warning("Failed loading state file (%s); using defaults.", exc)
-
-        # Default starter configuration
-        self.devices = [
-            {
-                "id": "dev-litt-1",
-                "name": "STUDIO A LITT",
-                "device_type": "litt",
-                "host": "192.168.1.50",
-                "port": 93,
-                "enable_gpio": True,
-                "enable_audio": False,
-                "gpio_port": "1",
-                "active_low": True,
-                "connected": False,
-                "segment_pin_map": {"red": 1, "yellow": 2, "green": 3, "blue": 4, "white": 5},
-                "segment_labels": {"red": "ON AIR", "yellow": "HOT MIC", "green": "PHONE", "blue": "CODEC", "white": "DOOR"},
-                "segment_states": {s: False for s in LITT_SEGMENTS},
-                "pin_states": {str(p): False for p in range(1, 6)},
-                "gpi_states": {str(p): False for p in range(1, 6)},
-                "onair85_pin_map": {"in1": 1, "in2": 2, "in3": 3, "in4": 4},
-                "standby_blue": True,
-                "onair85_mode": "off",
-                "sign_active": False,
-                "lw_channel": "",
-                "audio_db": -60.0,
-            }
-        ]
-        self.memory_slots = [
-            {"id": "mem-1", "type": "latching", "name": "StudioA_OnAirLatch", "value": False, "persistent": True}
-        ]
-        self.timers = [
-            {
-                "id": "tmr-syndicated",
-                "name": "Syndicated_Show_Block",
-                "timer_type": "day_of_week",
-                "days": [1, 2, 3, 4, 5],
-                "start_time": "09:00:00",
-                "end_time": "12:00:00",
-                "interval_ms": 5000,
-                "autoreset": False,
-                "enabled": False,
-                "elapsed": False,
-                "elapsed_end": False,
-            }
-        ]
-        self.save()
-
-    def save(self) -> None:
-        try:
-            payload = {
-                "devices": self.devices,
-                "flows": self.flows,
-                "patch_views": self.patch_views,
-                "memory_slots": self.memory_slots,
-                "timers": self.timers,
-                "syslog": self.syslog,
-            }
-            tmp_path = f"{STATE_FILE}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            os.replace(tmp_path, STATE_FILE)
-        except Exception as exc:
-            logger.error("Failed saving state file: %s", exc)
-
-    def add_log(self, category: str, message: str, level: str = "INFO") -> Dict[str, Any]:
-        entry = {
-            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + "Z",
-            "level": level.upper(),
-            "category": category.upper(),
-            "message": message,
-        }
-        self.logs.append(entry)
-        if len(self.logs) > 400:
-            self.logs = self.logs[-400:]
-
-        if self.syslog.get("enabled") and self.syslog.get("host"):
-            self._send_udp_syslog(entry)
-        return entry
-
-    def _send_udp_syslog(self, entry: Dict[str, Any]) -> None:
-        try:
-            host = str(self.syslog.get("host", "")).strip()
-            port = int(self.syslog.get("port", 514))
-            sev = 3 if entry["level"] == "ERROR" else (4 if entry["level"] == "WARN" else 6)
-            pri = 16 * 8 + sev  # local0
-            ts_rfc = datetime.now(timezone.utc).strftime("%b %d %H:%M:%S")
-            pkt = f"<{pri}>{ts_rfc} lighthouse [{entry['category']}] {entry['message']}".encode("utf-8", errors="replace")
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.sendto(pkt, (host, port))
-            sock.close()
-        except Exception:
-            pass
-
-
-store = StateStore()
-
-
-# ---------------------------------------------------------------------------
-# Axia LWRP Client Manager (Sends LOGIN + GPO <port> <mask> & Monitors GPI)
-# ---------------------------------------------------------------------------
-class LwrpManager:
-    def __init__(self) -> None:
-        self.connections: Dict[str, asyncio.StreamWriter] = {}
-        self.last_sent_cmd: Dict[str, str] = {}
-        self.gpi_states: Dict[str, Dict[int, Dict[int, bool]]] = {}  # host -> port -> pin -> is_low
-        self.tasks: Dict[str, asyncio.Task] = {}
-
-    def sync_connections(self) -> None:
-        wanted_hosts: Set[str] = set()
-        host_ports: Dict[str, int] = {}
-
-        for dev in store.devices:
-            h = str(dev.get("host", "")).strip()
-            if h:
-                wanted_hosts.add(h)
-                host_ports[h] = int(dev.get("port", 93))
-
-        for flow in store.flows:
-            if not flow.get("enabled", True):
-                continue
-            for node in flow.get("nodes", []):
-                if node.get("kind") == "input" and node.get("enabled", True):
-                    cfg = node.get("config", {})
-                    if cfg.get("source_type") == "gpi" and cfg.get("host"):
-                        h = str(cfg["host"]).strip()
-                        wanted_hosts.add(h)
-                        host_ports.setdefault(h, 93)
-
-        for h in list(self.tasks.keys()):
-            if h not in wanted_hosts:
-                self.tasks[h].cancel()
-                del self.tasks[h]
-                self.connections.pop(h, None)
-
-        for h in wanted_hosts:
-            if h not in self.tasks or self.tasks[h].done():
-                self.tasks[h] = asyncio.create_task(self._host_worker(h, host_ports.get(h, 93)))
-
-    async def _host_worker(self, host: str, port: int) -> None:
-        while True:
-            writer: Optional[asyncio.StreamWriter] = None
-            try:
-                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=4.0)
-                self.connections[host] = writer
-                self.last_sent_cmd.pop(host, None)
-
-                # Unlock LWRP write permissions immediately upon connect
-                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\n")
-                await writer.drain()
-
-                self._set_host_online(host, True)
-                store.add_log("LWRP", f"Connected & logged in to {host}:{port}")
-                await self.push_all_outputs(force=True)
-
-                while True:
-                    line_bytes = await reader.readline()
-                    if not line_bytes:
-                        break
-                    line = line_bytes.decode("utf-8", errors="ignore").strip()
-                    if line:
-                        await self._handle_lwrp_line(host, line)
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                self._set_host_online(host, False)
-                logger.debug("LWRP connection to %s:%s lost (%s); retrying in 4s...", host, port, exc)
-            finally:
-                self.connections.pop(host, None)
-                if writer:
-                    try:
-                        writer.close()
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
-            await asyncio.sleep(4.0)
-
-    def _set_host_online(self, host: str, online: bool) -> None:
-        changed = False
-        for dev in store.devices:
-            if str(dev.get("host", "")).strip() == host and dev.get("connected") != online:
-                dev["connected"] = online
-                changed = True
-        if changed:
-            asyncio.create_task(broadcast_full_state())
-
-    async def _handle_lwrp_line(self, host: str, line: str) -> None:
-        # Parse lines like "GPI 1 lHHHH" or "GPO 1 lHHHH"
-        parts = line.split()
-        if len(parts) >= 3 and parts[0] in ("GPI", "GPO"):
-            try:
-                p_num = int(parts[1])
-                mask = parts[2]
-                if len(mask) >= 5:
-                    pin_map = {i + 1: (mask[i].lower() == "l") for i in range(5)}
-                    if parts[0] == "GPI":
-                        self.gpi_states.setdefault(host, {})[p_num] = pin_map
-                        for dev in store.devices:
-                            if str(dev.get("host", "")).strip() == host and parse_logic_port_number(dev.get("gpio_port")) == p_num:
-                                dev["gpi_states"] = {str(k): v for k, v in pin_map.items()}
-                        await evaluate_all_flows()
-                    elif parts[0] == "GPO":
-                        for dev in store.devices:
-                            if str(dev.get("host", "")).strip() == host and parse_logic_port_number(dev.get("gpio_port")) == p_num:
-                                dev["pin_states"] = {str(k): v for k, v in pin_map.items()}
-                        await broadcast_full_state()
-            except ValueError:
-                pass
-
-    async def push_all_outputs(self, force: bool = False) -> None:
-        # Aggregate pin states per (host, logic_port)
-        port_agg: Dict[tuple, Dict[int, bool]] = {}
-        port_polarity: Dict[tuple, bool] = {}
-
-        for dev in store.devices:
-            if not dev.get("enable_gpio", True):
-                continue
-            host = str(dev.get("host", "")).strip()
-            p_num = parse_logic_port_number(dev.get("gpio_port", "1"))
-            key = (host, p_num)
-            port_agg.setdefault(key, {1: False, 2: False, 3: False, 4: False, 5: False})
-            port_polarity[key] = bool(dev.get("active_low", True))
-            p_states = dev.get("pin_states", {})
-            for pin in range(1, 6):
-                if p_states.get(str(pin), False) or p_states.get(pin, False):
-                    port_agg[key][pin] = True
-
-        for (host, p_num), pins in port_agg.items():
-            writer = self.connections.get(host)
-            if not writer:
-                continue
-            cmd = format_lwrp_gpo_command(p_num, pins, port_polarity.get((host, p_num), True))
-            cache_key = f"{host}:{p_num}"
-            if not force and self.last_sent_cmd.get(cache_key) == cmd:
-                continue
-            try:
-                writer.write(cmd.encode("ascii"))
-                await writer.drain()
-                self.last_sent_cmd[cache_key] = cmd
-            except Exception as exc:
-                logger.warning("Failed sending LWRP command to %s: %s", host, exc)
-
-
-lwrp_manager = LwrpManager()
-
-
-# ---------------------------------------------------------------------------
-# Livewire RTP Audio Silence & VU Meter Monitor
-# ---------------------------------------------------------------------------
-class LivewireAudioMonitor:
-    def __init__(self) -> None:
-        self.channel_db: Dict[str, float] = {}
-        self.silent_since: Dict[str, Optional[float]] = {}
-        self.tasks: Dict[str, asyncio.Task] = {}
-
-    def sync_streams(self) -> None:
-        wanted: Set[str] = set()
-        for dev in store.devices:
-            if dev.get("enable_audio") and str(dev.get("lw_channel", "")).strip():
-                wanted.add(str(dev["lw_channel"]).strip())
-        for flow in store.flows:
-            if not flow.get("enabled", True):
-                continue
-            for n in flow.get("nodes", []):
-                if n.get("kind") == "input" and n.get("enabled", True):
-                    cfg = n.get("config", {})
-                    if cfg.get("source_type") == "silence" and cfg.get("sil_src"):
-                        wanted.add(str(cfg["sil_src"]).strip())
-
-        for ch in list(self.tasks.keys()):
-            if ch not in wanted:
-                self.tasks[ch].cancel()
-                del self.tasks[ch]
-        for ch in wanted:
-            if ch not in self.tasks or self.tasks[ch].done():
-                self.tasks[ch] = asyncio.create_task(self._listen_multicast(ch))
-
-    async def _listen_multicast(self, channel_str: str) -> None:
-        mcast_ip = lw_channel_to_multicast(channel_str)
-        loop = asyncio.get_running_loop()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind(("", 5004))
-            mreq = struct.pack("4sl", socket.inet_aton(mcast_ip), socket.INADDR_ANY)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            sock.setblocking(False)
-        except Exception as exc:
-            logger.debug("Multicast bind failed for %s (%s): %s", channel_str, mcast_ip, exc)
-            sock.close()
-            return
-
-        try:
-            while True:
-                try:
-                    data = await asyncio.wait_for(loop.sock_recv(sock, 2048), timeout=1.0)
-                    if len(data) > 24:
-                        pcm = data[12:]
-                        sample_count = len(pcm) // 2
-                        if sample_count > 0:
-                            samples = struct.unpack(f">{sample_count}h", pcm[: sample_count * 2])
-                            rms = (sum(s * s for s in samples) / sample_count) ** 0.5
-                            import math
-                            db = 20.0 * math.log10(max(rms / 32768.0, 1e-4))
-                            self.channel_db[channel_str] = round(db, 1)
-                except asyncio.TimeoutError:
-                    self.channel_db[channel_str] = -60.0
-
-                db_now = self.channel_db.get(channel_str, -60.0)
-                for dev in store.devices:
-                    if str(dev.get("lw_channel", "")).strip() == channel_str:
-                        dev["audio_db"] = db_now
-                await asyncio.sleep(0.15)
-        except asyncio.CancelledError:
-            pass
-        finally:
-            sock.close()
-
-
-audio_monitor = LivewireAudioMonitor()
-
-
-# ---------------------------------------------------------------------------
-# Telos VX Call State Monitor (TCP Port 20510)
-# ---------------------------------------------------------------------------
-class TelosVxMonitor:
-    def __init__(self) -> None:
-        self.line_states: Dict[str, str] = {}  # "host:show:line" -> state
-        self.tasks: Dict[str, asyncio.Task] = {}
-
-    def sync_engines(self) -> None:
-        wanted: Dict[str, str] = {}
-        for flow in store.flows:
-            if not flow.get("enabled", True):
-                continue
-            for n in flow.get("nodes", []):
-                if n.get("kind") == "input" and n.get("enabled", True):
-                    cfg = n.get("config", {})
-                    if cfg.get("source_type") == "telos_vx" and cfg.get("vx_host"):
-                        h = str(cfg["vx_host"]).strip()
-                        wanted[h] = str(cfg.get("vx_show", "")).strip()
-        for h in list(self.tasks.keys()):
-            if h not in wanted:
-                self.tasks[h].cancel()
-                del self.tasks[h]
-        for h, show in wanted.items():
-            if h not in self.tasks or self.tasks[h].done():
-                self.tasks[h] = asyncio.create_task(self._vx_worker(h, show))
-
-    async def _vx_worker(self, host: str, show_name: str) -> None:
-        while True:
-            writer: Optional[asyncio.StreamWriter] = None
-            try:
-                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, 20510), timeout=4.0)
-                if show_name:
-                    writer.write(f'SELECT SHOW "{show_name}"\r\n'.encode("utf-8"))
-                    await writer.drain()
-                while True:
-                    raw = await reader.readline()
-                    if not raw:
-                        break
-                    line = raw.decode("utf-8", errors="ignore").strip()
-                    m = re.search(r"LINE\s+(\d+).*STATE=([A-Z_]+)", line, re.IGNORECASE)
-                    if m:
-                        ln = int(m.group(1))
-                        st = m.group(2).upper()
-                        self.line_states[f"{host}:{show_name}:{ln}"] = st
-                        self.line_states[f"{host}:{show_name}:0"] = st
-                        await evaluate_all_flows()
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                pass
-            finally:
-                if writer:
-                    try:
-                        writer.close()
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
-            await asyncio.sleep(5.0)
-
-
-vx_monitor = TelosVxMonitor()
-
-
-# ---------------------------------------------------------------------------
-# Pathfinder-Compatible Patchbay Evaluation Engine
+# Lighthouse Patchbay Evaluation Engine
 # ---------------------------------------------------------------------------
 delay_last_raw: Dict[str, str] = {}
 delay_output_state: Dict[str, str] = {}
@@ -592,7 +73,15 @@ def to_bool_value(val: Any) -> bool:
 
 def recompute_string_builder_slots() -> None:
     for slot in store.memory_slots:
-        if slot.get("type") == "string_builder":
+        if slot.get("type") == "array":
+            members = [m.get("name", "") for m in store.memory_slots if m.get("parent_id") == slot.get("id")]
+            slot["value"] = ", ".join(members)
+        elif slot.get("type") == "sap_property":
+            dev = next((d for d in store.devices if d.get("id") == slot.get("sap_device_id")), None)
+            if dev:
+                prop = slot.get("sap_prop", "connected")
+                slot["value"] = str(dev.get(prop, ""))
+        elif slot.get("type") == "string_builder":
             names = [s.strip() for s in str(slot.get("included_slots", "")).split(",") if s.strip()]
             out = str(slot.get("pattern") or "{0}")
             for idx, n in enumerate(names):
@@ -602,28 +91,90 @@ def recompute_string_builder_slots() -> None:
             slot["value"] = out
 
 
+def format_duration_seconds(total_secs: float, pattern: str = "hh:mm:ss") -> str:
+    secs = max(0, int(round(total_secs)))
+    h = secs // 3600
+    m = (secs % 3600) // 60
+    s = secs % 60
+    if pattern == "mm:ss":
+        return f"{(secs // 60):02d}:{s:02d}"
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
 def apply_memory_slot_action(slot: Dict[str, Any], action: str, incoming_val: str, rising_edge: bool) -> None:
+    # Array propagation: writing to an Array writes to all members
+    if slot.get("type") == "array":
+        for member in store.memory_slots:
+            if member.get("parent_id") == slot.get("id"):
+                apply_memory_slot_action(member, action, incoming_val, rising_edge)
+        recompute_string_builder_slots()
+        return
+
     if action == "set_value":
-        if str(slot.get("value")) != str(incoming_val):
-            slot["value"] = incoming_val
+        next_v: Any = to_bool_value(incoming_val) if slot.get("type") == "latching" else incoming_val
+        if slot.get("value") != next_v:
+            slot["value"] = next_v
             recompute_string_builder_slots()
             store.add_log("MEMORY", f"MemorySlot '{slot['name']}' set -> {slot['value']}")
         return
+
+    if action == "convert_timestamp":
+        raw = str(incoming_val or "").strip().lower()
+        m_dur = re.match(r"^(\d+(?:\.\d+)?)\s*([hms]?)$", raw)
+        if m_dur:
+            num = float(m_dur.group(1))
+            unit = m_dur.group(2) or "s"
+            mult = 3600.0 if unit == "h" else (60.0 if unit == "m" else 1.0)
+            slot["value"] = format_duration_seconds(num * mult, slot.get("pattern") or "hh:mm:ss")
+            recompute_string_builder_slots()
+            store.add_log("MEMORY", f"ConvertTimeStamp '{slot['name']}' ({raw}) -> {slot['value']}")
+        return
+
     if not rising_edge:
         return
+
     if action == "trigger" or slot.get("type") == "latching":
         slot["value"] = not bool(slot.get("value", False))
         recompute_string_builder_slots()
         store.add_log("MEMORY", f"LatchingMemorySlot '{slot['name']}' toggled -> {slot['value']}")
-    elif action in ("increment", "decrement"):
+    elif action in ("increment", "decrement", "multiply", "divide", "divide_round", "round", "floor", "ceiling"):
+        import math
         try:
-            cur = int(slot.get("value", 0))
+            cur = float(slot.get("value", 0))
         except (ValueError, TypeError):
-            cur = 0
-        cur += 1 if action == "increment" else -1
-        m = re.match(r"^(-?\d+)\s*-\s*(-?\d+)$", str(slot.get("range", "")).strip())
+            cur = 0.0
+        try:
+            operand = float(incoming_val) if str(incoming_val).strip() not in ("", "True", "False") else 1.0
+        except ValueError:
+            operand = 1.0
+
+        if action == "increment":
+            cur += operand
+        elif action == "decrement":
+            cur -= operand
+        elif action == "multiply":
+            cur *= operand
+        elif action == "divide" and operand != 0:
+            cur = cur / operand
+        elif action == "divide_round" and operand != 0:
+            cur = round(cur / operand)
+        elif action == "round":
+            cur = round(operand)
+        elif action == "floor":
+            cur = math.floor(operand)
+        elif action == "ceiling":
+            cur = math.ceil(operand)
+
+        if cur == int(cur):
+            cur = int(cur)
+
+        m = re.match(r"^(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)$", str(slot.get("range", "")).strip())
         if m:
-            min_v, max_v = int(m.group(1)), int(m.group(2))
+            min_v, max_v = float(m.group(1)), float(m.group(2))
+            if min_v == int(min_v):
+                min_v = int(min_v)
+            if max_v == int(max_v):
+                max_v = int(max_v)
             loop = slot.get("loop_action", "Both")
             if cur > max_v:
                 cur = min_v if loop in ("Both", "Forward") else max_v
@@ -632,9 +183,19 @@ def apply_memory_slot_action(slot: Dict[str, Any], action: str, incoming_val: st
         slot["value"] = cur
         recompute_string_builder_slots()
         store.add_log("MEMORY", f"NumericMemorySlot '{slot['name']}' {action} -> {cur}")
-    elif action == "set_timestamp":
+    elif action in ("set_timestamp", "set_timestamp_plus"):
         now = datetime.now()
-        slot["value"] = now.strftime("%H:%M:%S") if slot.get("ts_format") == "time" else now.strftime("%Y-%m-%d %H:%M:%S")
+        if action == "set_timestamp_plus":
+            try:
+                add_ms = float(incoming_val)
+            except ValueError:
+                add_ms = 0.0
+            now = now + timedelta(milliseconds=add_ms)
+        pat = str(slot.get("pattern") or "").strip()
+        if pat == "hh:mm:ss" or slot.get("ts_format") == "time":
+            slot["value"] = now.strftime("%H:%M:%S")
+        else:
+            slot["value"] = now.strftime("%Y-%m-%d %H:%M:%S")
         recompute_string_builder_slots()
         store.add_log("MEMORY", f"TimeStampSlot '{slot['name']}' -> {slot['value']}")
 
@@ -751,24 +312,24 @@ def get_start_point_value(node: Dict[str, Any]) -> tuple[str, bool]:
             audio_monitor.silent_since.setdefault(ch, now_ts)
         else:
             audio_monitor.silent_since[ch] = None
-        since = audio_monitor.silent_since.get(ch)
-        is_silent = forced or (since is not None and (now_ts - since) >= delay_s)
-        return ("AudioSilent" if is_silent else "AudioPresent", is_silent)
-
-    return ("True" if forced else "False", forced)
-
-
-def match_translator_rule(from_pat: str, actual: str) -> bool:
+def match_translator_rule(from_pat: str, actual: str) -> tuple[bool, str]:
     pat = str(from_pat or "*").strip()
     val = str(actual or "").strip()
     if pat == "*":
-        return True
+        return (True, val)
+    rx_match = re.match(r"^Regex\.Match\((.*)\)$", pat, re.IGNORECASE)
+    if rx_match:
+        try:
+            m = re.search(rx_match.group(1), val, re.IGNORECASE)
+            return (bool(m), m.group(0) if m else "")
+        except re.error:
+            return (False, "")
     rx = re.match(r"^Regex\.IsMatch\((.*)\)$", pat, re.IGNORECASE)
     if rx:
         try:
-            return bool(re.search(rx.group(1), val, re.IGNORECASE))
+            return (bool(re.search(rx.group(1), val, re.IGNORECASE)), val)
         except re.error:
-            return False
+            return (False, "")
     def norm(s: str) -> str:
         l = s.lower()
         if l in ("low", "l"):
@@ -776,15 +337,15 @@ def match_translator_rule(from_pat: str, actual: str) -> bool:
         if l in ("high", "h"):
             return "high"
         return l
-    return norm(pat) == norm(val)
+    return (norm(pat) == norm(val), val)
 
 
-def resolve_translator_to(to_pat: str, actual: str) -> str:
+def resolve_translator_to(to_pat: str, matched_str: str) -> str:
     to_s = str(to_pat or "*").strip()
     if to_s == "*":
-        return str(actual or "")
+        return str(matched_str or "")
     if "*" in to_s:
-        return to_s.replace("*", str(actual or ""))
+        return to_s.replace("*", str(matched_str or ""))
     return to_s
 
 
@@ -866,8 +427,9 @@ async def evaluate_all_flows() -> None:
                         in_val = inc_vals[0]
                         rules = cfg.get("rules") or [{"from": "Low", "to": "True"}, {"from": "*", "to": "False"}]
                         for r in rules:
-                            if match_translator_rule(r.get("from", "*"), in_val):
-                                mapped = resolve_translator_to(r.get("to", "*"), in_val)
+                            matched, captured_sub = match_translator_rule(r.get("from", "*"), in_val)
+                            if matched:
+                                mapped = resolve_translator_to(r.get("to", "*"), captured_sub)
                                 if mapped.lower() != "<nochange>":
                                     values[n["id"]] = mapped
                                     states[n["id"]] = to_bool_value(mapped)
@@ -881,6 +443,7 @@ async def evaluate_all_flows() -> None:
                     reset_on_change = cfg.get("reset_on_change", True)
                     out_mode = cfg.get("output_value_mode", "start")
                     cancel_val = str(cfg.get("cancel_value", "")).strip()
+                    bypass_vals = [b.strip().lower() for b in str(cfg.get("bypass_values", "")).splitlines() if b.strip()]
                     clear_after = bool(cfg.get("clear_after", False))
                     clear_val = str(cfg.get("clear_value", "False")).strip() or "False"
 
@@ -892,6 +455,16 @@ async def evaluate_all_flows() -> None:
                         if cancel_val and raw_val.lower() == cancel_val.lower():
                             if nid in delay_tasks:
                                 delay_tasks[nid].cancel()
+                        elif raw_val.lower() in bypass_vals:
+                            if nid in delay_tasks:
+                                delay_tasks[nid].cancel()
+                            delay_output_state[nid] = raw_val
+                            if clear_after:
+                                async def _clear_bypass(node_id: str = nid) -> None:
+                                    await asyncio.sleep(0.12)
+                                    delay_output_state[node_id] = clear_val
+                                    await evaluate_all_flows()
+                                delay_tasks[nid] = asyncio.create_task(_clear_bypass())
                         elif reset_on_change or nid not in delay_tasks or delay_tasks[nid].done():
                             if nid in delay_tasks:
                                 delay_tasks[nid].cancel()
@@ -1081,8 +654,39 @@ async def scheduler_background_loop() -> None:
                 if bool(tmr.get("elapsed", False)) != next_elapsed:
                     tmr["elapsed"] = next_elapsed
                     tmr["elapsed_end"] = not next_elapsed
+                    if next_elapsed:
+                        tmr["last_raise"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+                        # Direct Timer Start Property action
+                        if tmr.get("start_slot_id"):
+                            s_obj = next((m for m in store.memory_slots if m.get("id") == tmr["start_slot_id"]), None)
+                            if s_obj:
+                                apply_memory_slot_action(s_obj, "set_value", str(tmr.get("start_value", "")), True)
+                    else:
+                        # Direct Timer End Property action
+                        if tmr.get("end_slot_id"):
+                            e_obj = next((m for m in store.memory_slots if m.get("id") == tmr["end_slot_id"]), None)
+                            if e_obj:
+                                apply_memory_slot_action(e_obj, "set_value", str(tmr.get("end_value", "")), True)
                     changed = True
                     store.add_log("TIMER", f"Schedule '{tmr['name']}' -> {'ACTIVE WINDOW' if next_elapsed else 'ENDED'}")
+
+            # Cleanup Options for completed Date/Time events
+            if store.timer_cleanup_days >= 0:
+                cutoff = now - timedelta(days=store.timer_cleanup_days)
+                before_len = len(store.timers)
+                kept = []
+                for tmr in store.timers:
+                    if tmr.get("timer_type") == "date_time" and tmr.get("end_dt"):
+                        try:
+                            if datetime.fromisoformat(tmr["end_dt"]) < cutoff:
+                                continue
+                        except ValueError:
+                            pass
+                    kept.append(tmr)
+                if len(kept) != before_len:
+                    store.timers = kept
+                    store.save()
+                    changed = True
 
             if changed:
                 await evaluate_all_flows()
@@ -1134,6 +738,11 @@ class MemorySlotPayload(BaseModel):
     type: str = "latching"
     name: str
     value: Any = False
+    startup_state: str = "LastKnown"
+    startup_value: str = ""
+    parent_id: Optional[str] = None
+    sap_device_id: Optional[str] = None
+    sap_prop: str = "connected"
     range: str = "1-10"
     loop_action: str = "Both"
     included_slots: str = ""
@@ -1148,10 +757,16 @@ class TimerPayload(BaseModel):
     days: List[int] = [1, 2, 3, 4, 5]
     start_time: str = "09:00:00"
     end_time: str = "12:00:00"
+    timezone: str = "America/New_York"
+    dst_mode: str = "clock"
     interval_ms: int = 5000
     autoreset: bool = False
     start_dt: str = ""
     end_dt: str = ""
+    start_slot_id: Optional[str] = None
+    start_value: str = ""
+    end_slot_id: Optional[str] = None
+    end_value: str = ""
     enabled: bool = True
 
 
@@ -1163,12 +778,14 @@ class SyslogPayload(BaseModel):
 
 @app.get("/api/state")
 async def api_get_state() -> Dict[str, Any]:
+    recompute_string_builder_slots()
     return {
         "devices": store.devices,
         "flows": store.flows,
         "patch_views": store.patch_views,
         "memory_slots": store.memory_slots,
         "timers": store.timers,
+        "timer_cleanup_days": store.timer_cleanup_days,
         "syslog": store.syslog,
         "logs": store.logs[-150:],
     }
@@ -1296,19 +913,19 @@ async def api_trigger_memory_slot(slot_id: str, body: Dict[str, Any]) -> Dict[st
 
 @app.delete("/api/memory-slots/{slot_id}")
 async def api_delete_memory_slot(slot_id: str) -> Dict[str, Any]:
-    store.memory_slots = [m for m in store.memory_slots if m["id"] != slot_id]
+    store.memory_slots = [m for m in store.memory_slots if m["id"] != slot_id and m.get("parent_id") != slot_id]
+    recompute_string_builder_slots()
     store.save()
     await broadcast_full_state()
     return {"ok": True}
 
 
-@app.post("/api/timers")
-async def api_create_timer(body: TimerPayload) -> Dict[str, Any]:
-    tmr = {"id": f"tmr-{uuid.uuid4().hex[:6]}", **body.model_dump(), "elapsed": False, "elapsed_end": False}
-    store.timers.append(tmr)
-    if tmr["timer_type"] == "interval" and tmr["enabled"]:
-        start_interval_timer(tmr)
+@app.post("/api/timers/cleanup")
+async def api_set_timer_cleanup(body: Dict[str, Any]) -> Dict[str, Any]:
+    store.timer_cleanup_days = int(body.get("days", -1))
     store.save()
+    await broadcast_full_state()
+    return {"timer_cleanup_days": store.timer_cleanup_days}
     store.add_log("TIMER", f"Created {tmr['timer_type']} timer '{tmr['name']}'")
     await evaluate_all_flows()
     return tmr
@@ -1793,6 +1410,7 @@ HTML_UI = r"""<!DOCTYPE html>
           </div>
           <label class="flex items-center gap-2 text-[11px] text-zinc-200 cursor-pointer"><input id="nm-delay-reset" type="checkbox" checked class="accent-cyan-500 w-4 h-4" /> Reset delay if input changes</label>
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">CANCEL VALUE (OPTIONAL)</label><input id="nm-delay-cancel-val" type="text" placeholder="e.g., False" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">BYPASS VALUES (ONE PER LINE — SKIP DELAY)</label><textarea id="nm-delay-bypass-vals" rows="2" placeholder="Emergency" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100"></textarea></div>
           <div class="bg-zinc-950 border border-zinc-800 p-2.5 rounded space-y-2">
             <label class="flex items-center gap-2 text-[11px] text-cyan-300 font-bold cursor-pointer"><input id="nm-delay-clear-after" type="checkbox" class="accent-cyan-500 w-4 h-4" /> Clear output after countdown completes</label>
             <input id="nm-delay-clear-val" type="text" value="False" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100" />
@@ -1816,7 +1434,7 @@ HTML_UI = r"""<!DOCTYPE html>
           </div>
           <div id="nm-out-memory-wrap" class="hidden grid grid-cols-2 gap-2">
             <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TARGET MEMORY SLOT</label><select id="nm-out-mem-slot" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-amber-300 font-bold"></select></div>
-            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">ACTION</label><select id="nm-out-mem-action" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-bold"><option value="trigger">Trigger (Latching)</option><option value="set_value">SlotValue (Write)</option><option value="increment">Increment (+1)</option><option value="decrement">Decrement (-1)</option><option value="set_timestamp">SetTimeStamp</option></select></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">ACTION / PROPERTY</label><select id="nm-out-mem-action" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-bold"><option value="trigger">Trigger (Latching)</option><option value="set_value">SlotValue (Write)</option><option value="increment">Increment (+N)</option><option value="decrement">Decrement (-N)</option><option value="multiply">Multiply (*N)</option><option value="divide">Divide (/N)</option><option value="divide_round">DivideRound</option><option value="round">Round</option><option value="floor">Floor</option><option value="ceiling">Ceiling</option><option value="set_timestamp">SetTimeStamp</option><option value="set_timestamp_plus">SetTimeStampPlus (+ms)</option><option value="convert_timestamp">ConvertTimeStamp</option></select></div>
           </div>
           <div id="nm-out-timer-wrap" class="hidden grid grid-cols-2 gap-2">
             <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TARGET TIMER</label><select id="nm-out-timer-id" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-cyan-300 font-bold"></select></div>
@@ -1838,14 +1456,22 @@ HTML_UI = r"""<!DOCTYPE html>
   <div id="memory-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-2xl w-full p-5 shadow-2xl space-y-4 font-mono-tech text-xs max-h-[90vh] overflow-y-auto">
       <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
-        <h3 class="font-extrabold text-sm text-zinc-100 uppercase">PATHFINDER MEMORY SLOTS</h3>
+        <h3 class="font-extrabold text-sm text-zinc-100 uppercase">LIGHTHOUSE MEMORY SLOTS</h3>
         <button onclick="closeMemorySlotsModal()" class="text-zinc-400 hover:text-white text-sm px-2">&times;</button>
       </div>
       <form onsubmit="createMemorySlot(event)" class="bg-zinc-950 border border-zinc-800 p-3 rounded-lg space-y-2.5">
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">SLOT TYPE</label><select id="new-mem-slot-type" onchange="toggleMemorySlotFormFields()" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-amber-300 font-bold"><option value="latching">Latching Memory Slot</option><option value="standard">Memory Slot</option><option value="numeric">Numeric Memory Slot</option><option value="string_builder">String Builder Slot</option><option value="timestamp">Time Stamp Slot</option></select></div>
+          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">SLOT TYPE</label><select id="new-mem-slot-type" onchange="toggleMemorySlotFormFields()" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-amber-300 font-bold"><option value="latching">Latching Memory Slot</option><option value="standard">Memory Slot</option><option value="numeric">Numeric Memory Slot</option><option value="sap_property">Device Property Slot</option><option value="string_builder">String Builder Slot</option><option value="timestamp">Time Stamp Slot</option><option value="array">Array Memory Slot</option></select></div>
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">SLOT NAME</label><input id="new-mem-slot-name" type="text" required class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">INITIAL VALUE</label><input id="new-mem-slot-val" type="text" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">STARTUP STATE</label><select id="new-mem-startup-state" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100"><option value="LastKnown">LastKnown</option><option value="StaticValue">StaticValue</option><option value="Blank">Blank</option></select></div>
+          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">STARTUP VALUE (IF STATIC)</label><input id="new-mem-startup-val" type="text" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100" /></div>
+        </div>
+        <div id="mem-sap-fields" class="hidden grid grid-cols-2 gap-2">
+          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">SOURCE DEVICE</label><select id="new-mem-sap-dev" class="w-full bg-black border border-zinc-700 px-2 py-1 text-sky-300"></select></div>
+          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PROPERTY</label><select id="new-mem-sap-prop" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100"><option value="connected">Online / Connected</option><option value="onair85_mode">On-Air Light Mode</option><option value="audio_db">Livewire Audio dBFS</option></select></div>
         </div>
         <div id="mem-numeric-fields" class="hidden grid grid-cols-2 gap-2">
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">RANGE (MIN-MAX)</label><input id="new-mem-range" type="text" value="1-10" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100" /></div>
@@ -1910,6 +1536,26 @@ HTML_UI = r"""<!DOCTYPE html>
       </form>
       <div id="timers-list" class="space-y-2 max-h-64 overflow-y-auto"></div>
       <div class="flex justify-end pt-2 border-t border-zinc-800"><button type="button" onclick="closeTimersModal()" class="px-4 py-1.5 rounded bg-zinc-800 text-zinc-200 font-bold">DONE</button></div>
+    </div>
+  </div>
+
+  <!-- NEW VIEW FOLDER MODAL -->
+  <div id="view-folder-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4 font-mono-tech text-xs">
+      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
+        <h3 class="font-extrabold text-sm text-zinc-100 uppercase">NEW PATCHBAY VIEW FOLDER</h3>
+        <button onclick="closeNewViewModal()" class="text-zinc-400 hover:text-white text-sm px-2">&times;</button>
+      </div>
+      <form onsubmit="submitNewPatchView(event)" class="space-y-3">
+        <div>
+          <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">VIEW FOLDER NAME</label>
+          <input id="new-view-folder-name" type="text" required placeholder="e.g., Newsroom, VX Calls, Syndication" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2 border-t border-zinc-800">
+          <button type="button" onclick="closeNewViewModal()" class="px-3 py-1.5 rounded bg-zinc-800 text-zinc-300 font-bold">CANCEL</button>
+          <button type="submit" class="px-4 py-1.5 rounded bg-emerald-500 text-zinc-950 font-extrabold uppercase">CREATE VIEW</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -2154,10 +1800,22 @@ HTML_UI = r"""<!DOCTYPE html>
       const box = document.getElementById('patchbay-views-tabs');
       if (box) box.innerHTML = patchViews.map(v => `<button onclick="selectPatchView('${v}')" class="px-2.5 py-1 rounded text-[10px] font-bold uppercase ${v === activePatchView ? 'bg-emerald-500 text-zinc-950' : 'bg-zinc-900 text-zinc-300 border border-zinc-800'}">${v}</button>`).join('');
     }
-    async function promptNewPatchView() {
-      const name = window.prompt('Enter new View folder name:');
-      if (!name || !name.trim()) return;
-      await fetch('/api/patch-views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name.trim() }) });
+    function promptNewPatchView() {
+      document.getElementById('new-view-folder-name').value = '';
+      document.getElementById('view-folder-modal').classList.remove('hidden');
+      setTimeout(() => document.getElementById('new-view-folder-name').focus(), 40);
+    }
+    function closeNewViewModal() {
+      document.getElementById('view-folder-modal').classList.add('hidden');
+    }
+    async function submitNewPatchView(e) {
+      e.preventDefault();
+      const clean = (document.getElementById('new-view-folder-name').value || '').trim();
+      if (!clean) return;
+      await fetch('/api/patch-views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: clean }) });
+      activePatchView = clean;
+      closeNewViewModal();
+      showToast(`Created View folder "${clean}".`);
     }
 
     function renderSavedFlowsList() {
@@ -2340,6 +1998,7 @@ HTML_UI = r"""<!DOCTYPE html>
         document.getElementById('nm-delay-out-val').value = n.config.output_value_mode || 'start';
         document.getElementById('nm-delay-reset').checked = n.config.reset_on_change !== false;
         document.getElementById('nm-delay-cancel-val').value = n.config.cancel_value || '';
+        document.getElementById('nm-delay-bypass-vals').value = n.config.bypass_values || '';
         document.getElementById('nm-delay-clear-after').checked = !!n.config.clear_after;
         document.getElementById('nm-delay-clear-val').value = n.config.clear_value || 'False';
       } else if (n.kind === 'output') {
@@ -2437,6 +2096,7 @@ HTML_UI = r"""<!DOCTYPE html>
           output_value_mode: document.getElementById('nm-delay-out-val').value,
           reset_on_change: document.getElementById('nm-delay-reset').checked,
           cancel_value: document.getElementById('nm-delay-cancel-val').value.trim(),
+          bypass_values: document.getElementById('nm-delay-bypass-vals').value,
           clear_after: document.getElementById('nm-delay-clear-after').checked,
           clear_value: document.getElementById('nm-delay-clear-val').value.trim() || 'False'
         };
@@ -2584,14 +2244,20 @@ HTML_UI = r"""<!DOCTYPE html>
     function toggleMemorySlotFormFields() {
       const t = document.getElementById('new-mem-slot-type').value;
       document.getElementById('mem-numeric-fields').classList.toggle('hidden', t !== 'numeric');
+      document.getElementById('mem-sap-fields').classList.toggle('hidden', t !== 'sap_property');
       document.getElementById('mem-builder-fields').classList.toggle('hidden', t !== 'string_builder');
       document.getElementById('mem-timestamp-fields').classList.toggle('hidden', t !== 'timestamp');
     }
-    function openMemorySlotsModal() { toggleMemorySlotFormFields(); renderMemorySlotsList(); document.getElementById('memory-modal').classList.remove('hidden'); }
+    function openMemorySlotsModal() {
+      document.getElementById('new-mem-sap-dev').innerHTML = devices.map(d => `<option value="${d.id}">${d.name}</option>`).join('');
+      toggleMemorySlotFormFields();
+      renderMemorySlotsList();
+      document.getElementById('memory-modal').classList.remove('hidden');
+    }
     function closeMemorySlotsModal() { document.getElementById('memory-modal').classList.add('hidden'); }
     function renderMemorySlotsList() {
       document.getElementById('memory-slots-list').innerHTML = memorySlots.map(s => `<div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
-        <div><span class="font-bold text-zinc-100">${s.name}</span> <span class="text-[9px] px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-amber-300 uppercase">${s.type}</span><div class="text-[10px] text-zinc-400">SlotValue: <span class="text-emerald-400 font-bold">${s.value}</span></div></div>
+        <div><span class="font-bold text-zinc-100">${s.name}</span> <span class="text-[9px] px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-amber-300 uppercase">${s.type}</span> <span class="text-[9px] text-zinc-500">[${s.startup_state || 'LastKnown'}]</span><div class="text-[10px] text-zinc-400">SlotValue: <span class="text-emerald-400 font-bold">${s.value}</span></div></div>
         <div class="flex gap-1.5"><button onclick="fetch('/api/memory-slots/${s.id}/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'trigger'})})" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-amber-300 font-bold text-[10px]">TRIGGER</button><button onclick="fetch('/api/memory-slots/${s.id}',{method:'DELETE'})" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
       </div>`).join('');
     }
@@ -2601,6 +2267,10 @@ HTML_UI = r"""<!DOCTYPE html>
         type: document.getElementById('new-mem-slot-type').value,
         name: document.getElementById('new-mem-slot-name').value.trim(),
         value: document.getElementById('new-mem-slot-val').value.trim(),
+        startup_state: document.getElementById('new-mem-startup-state').value,
+        startup_value: document.getElementById('new-mem-startup-val').value.trim(),
+        sap_device_id: document.getElementById('new-mem-sap-dev').value,
+        sap_prop: document.getElementById('new-mem-sap-prop').value,
         range: document.getElementById('new-mem-range').value.trim(),
         loop_action: document.getElementById('new-mem-loop').value,
         included_slots: document.getElementById('new-mem-included').value.trim(),
