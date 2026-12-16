@@ -195,27 +195,41 @@ class LwrpManager:
                     dev["connected"] = True
                     self.ctrl.logger.log("LWRP", f"Connected to {dev['name']} ({host}:{port})", "INFO", self.ctrl.state.get("syslog"))
                 # Authenticate & subscribe to GPI/GPO state changes + Console Faders + Source/Dest tables + Audio Levels
-                lvl_subs = "\r\n".join([f"ADD LVL SRC {i}\r\nADD LVL DST {i}" for i in range(1, 9)])
-                writer.write(f"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD FACH\r\nSRC\r\nDST\r\nFACH\r\n{lvl_subs}\r\n".encode("utf-8"))
+                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD FACH\r\nADD LVL\r\nSRC\r\nDST\r\nFACH\r\n")
                 await writer.drain()
                 self.last_gpo_mask = {k: v for k, v in self.last_gpo_mask.items() if k[0] != dev_id}
-                await self.ctrl.evaluate_and_apply()
-
-                poller = asyncio.create_task(self._lvl_poll_loop(dev_id, writer))
-                try:
-                    while True:
-                        line_bytes = await reader.readline()
-                        if not line_bytes:
-                            break
-                        line = line_bytes.decode("utf-8", errors="replace").strip()
-                        if line:
-                            await self._handle_lwrp_line(dev, line)
-                finally:
-                    poller.cancel()
-            except asyncio.CancelledError:
-                if writer:
-                    writer.close()
+        # Parse LWRP Audio Level: LVL SRC 4 PEAK_L:-142 PEAK_R:-138 or LVL SRC 4 L:-14.2 R:-13.8
+        m_lvl = re.match(r"^LVL\s+(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
+        if m_lvl:
+            direction = m_lvl.group(1).upper()
+            port_num = m_lvl.group(2)
+            rest = m_lvl.group(3)
+            matched_dir = dev.get("_lwrp_matched_dir")
+            matched_port = dev.get("_lwrp_matched_port")
+            if matched_dir and matched_port and (direction != matched_dir or port_num != matched_port):
                 return
+            db_matches = re.findall(r"(?:PEAK_[LR]|RMS_[LR]|[LR])\s*:\s*(-?\d+(?:\.\d+)?)", rest, re.IGNORECASE)
+            if db_matches:
+                vals = []
+                for raw_v in db_matches:
+                    v = float(raw_v)
+                    # Axia xNode LWRP LVL reports integer tenths of a dB (e.g. -85 => -8.5 dBFS, -142 => -14.2 dBFS)
+                    if "." not in raw_v:
+                        v = v / 10.0
+                    vals.append(v)
+                peak_db = max(vals)
+                if not matched_dir and peak_db <= -59.5 and dev.get("audio_db", -60.0) > -59.5:
+                    return
+                peak_db = max(-60.0, min(0.0, peak_db))
+                if not dev.get("_logged_first_lvl"):
+                    dev["_logged_first_lvl"] = True
+                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Receiving LWRP LVL ({direction} {port_num}): {round(peak_db, 1)} dBFS ({rest.strip()})", "INFO", self.ctrl.state.get("syslog"))
+                dev["audio_db"] = round(peak_db, 1)
+                dev["_last_lwrp_lvl_ts"] = time.monotonic()
+            elif not dev.get("_logged_unparsed_lvl"):
+                dev["_logged_unparsed_lvl"] = True
+                self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Raw LWRP LVL line: {line}", "INFO", self.ctrl.state.get("syslog"))
+            return
             except Exception as exc:
                 if dev.get("connected", True):
                     dev["connected"] = False
@@ -352,8 +366,48 @@ class LwrpManager:
 
 
 # ---------------------------------------------------------------------------
-# Livewire RTP UDP Multicast Audio Monitor (Port 5004)
+# Livewire RTP UDP Multicast Audio Monitor (Port 5004 via DatagramProtocol)
 # ---------------------------------------------------------------------------
+class _LivewireRtpProtocol(asyncio.DatagramProtocol):
+    def __init__(self, monitor: "LivewireAudioMonitor", stream_key: str, mcast_ip: str):
+        self.monitor = monitor
+        self.stream_key = stream_key
+        self.mcast_ip = mcast_ip
+        self.logged_first = False
+
+    def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
+        if len(data) <= 24:
+            return
+        b0 = data[0]
+        cc = b0 & 0x0F
+        has_ext = bool(b0 & 0x10)
+        offset = 12 + (cc * 4)
+        if has_ext and len(data) >= offset + 4:
+            ext_len = struct.unpack("!H", data[offset + 2:offset + 4])[0]
+            offset += 4 + (ext_len * 4)
+        payload = data[offset:]
+        sample_count = len(payload) // 3
+        if sample_count <= 0:
+            return
+        sq_sum = 0.0
+        step = max(1, sample_count // 48)
+        used = 0
+        for i in range(0, sample_count * 3 - 2, step * 3):
+            raw24 = struct.unpack(">i", (b"\xff" if payload[i] & 0x80 else b"\x00") + payload[i:i + 3])[0]
+            norm = raw24 / 8388608.0
+            sq_sum += norm * norm
+            used += 1
+        if used > 0:
+            rms = math.sqrt(sq_sum / used)
+            db = 20.0 * math.log10(max(rms, 1e-4))
+            db = max(-60.0, min(0.0, round(db, 1)))
+            self.monitor.stream_levels[self.stream_key] = db
+            self.monitor.last_packet_ts[self.stream_key] = time.monotonic()
+            if not self.logged_first:
+                self.logged_first = True
+                self.monitor.ctrl.logger.log("AUDIO", f"Receiving Livewire RTP stream {self.stream_key} ({self.mcast_ip}:5004) -> {db} dBFS", "INFO", self.monitor.ctrl.state.get("syslog"))
+
+
 class LivewireAudioMonitor:
     def __init__(self, controller: "PulseGridController"):
         self.ctrl = controller
@@ -386,8 +440,7 @@ class LivewireAudioMonitor:
         mcast_ip = livewire_channel_to_multicast(stream_key)
         if not mcast_ip:
             return
-        sock = None
-        logged_first_pkt = False
+        transport = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -396,10 +449,8 @@ class LivewireAudioMonitor:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
                 except Exception:
                     pass
-            # Bind to Livewire Standard Stream RTP UDP port 5004 so multicast packets are delivered
             sock.bind(("0.0.0.0", 5004))
 
-            # Join multicast on the Livewire NIC and all local IPv4 interfaces
             iface_ips = {"0.0.0.0"}
             if ref_host:
                 iface_ips.add(get_local_interface_ip(ref_host))
@@ -415,58 +466,25 @@ class LivewireAudioMonitor:
                 except Exception:
                     pass
 
-            sock.setblocking(False)
             loop = asyncio.get_running_loop()
-
+            transport, _ = await loop.create_datagram_endpoint(
+                lambda: _LivewireRtpProtocol(self, stream_key, mcast_ip),
+                sock=sock,
+            )
             while True:
-                data, _ = await loop.sock_recvfrom(sock, 2048)
-                # Standard RTP header is 12 bytes + CSRC (4*CC) + optional extension header
-                if len(data) > 24:
-                    b0 = data[0]
-                    cc = b0 & 0x0F
-                    has_ext = bool(b0 & 0x10)
-                    offset = 12 + (cc * 4)
-                    if has_ext and len(data) >= offset + 4:
-                        ext_len = struct.unpack("!H", data[offset + 2:offset + 4])[0]
-                        offset += 4 + (ext_len * 4)
-                    payload = data[offset:]
-                    sample_count = len(payload) // 3
-                    if sample_count > 0:
-                        sq_sum = 0.0
-                        step = max(1, sample_count // 48)
-                        used = 0
-                        for i in range(0, sample_count * 3 - 2, step * 3):
-                            # Big-endian signed 24-bit PCM sample
-                            raw24 = struct.unpack(">i", (b"\xff" if payload[i] & 0x80 else b"\x00") + payload[i:i + 3])[0]
-                            norm = raw24 / 8388608.0
-                            sq_sum += norm * norm
-                            used += 1
-                        if used > 0:
-                            rms = math.sqrt(sq_sum / used)
-                            db = 20.0 * math.log10(max(rms, 1e-4))
-                            db = max(-60.0, min(0.0, round(db, 1)))
-                            self.stream_levels[stream_key] = db
-                            self.last_packet_ts[stream_key] = time.monotonic()
-                            if not logged_first_pkt:
-                                logged_first_pkt = True
-                                self.ctrl.logger.log("AUDIO", f"Receiving Livewire RTP audio stream {stream_key} ({mcast_ip}:5004) -> {db} dBFS", "INFO", self.ctrl.state.get("syslog"))
+                await asyncio.sleep(3600)
         except asyncio.CancelledError:
             pass
         except Exception as exc:
-            self.ctrl.logger.log("AUDIO", f"Livewire RTP listener error for {stream_key} ({mcast_ip}:5004): {exc}", "WARN", self.ctrl.state.get("syslog"))
+            self.ctrl.logger.log("AUDIO", f"Livewire RTP listener error for {stream_key} ({mcast_ip}:5004): {type(exc).__name__} {exc}", "WARN", self.ctrl.state.get("syslog"))
         finally:
-            if sock:
-                try:
-                    sock.close()
-                except Exception:
-                    pass
+            if transport:
+                transport.close()
 
     def get_stream_db(self, dev: Optional[Dict[str, Any]], stream_key: str) -> float:
         now = time.monotonic()
-        # 1) Prefer real-time LWRP LVL telemetry over TCP port 93 when active
         if dev and (now - float(dev.get("_last_lwrp_lvl_ts", 0.0))) < 2.0:
             return float(dev.get("audio_db", -60.0))
-        # 2) Fallback to Livewire UDP multicast packets received within last 1.5s
         if stream_key in self.last_packet_ts and (now - self.last_packet_ts[stream_key]) < 1.5:
             return self.stream_levels.get(stream_key, -60.0)
         return -60.0
