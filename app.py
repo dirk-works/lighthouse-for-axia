@@ -1,37 +1,13 @@
 """
-PULSEGRID — Enterprise Broadcast Telemetry, Patchbay & Scheduling Controller
-==========================================================================
-Controls:
-  1. Yellowtec Litt 5-Segment Signal Towers (Red, Yellow, Green, Blue, White)
-     via NotABotYet Interface for Yellowtec Litt Signaling Device (Axia LWRP)
-  2. Studio On-Air Lights (NotABotYet ON-AIR 85 / Titus BPL) via Axia LWRP GPO
-  3. Axia xNodes & Consoles (Quasar / Fusion / IQx) for GPIO and Livewire Audio
-
-Features:
-  - Pulsegrid Patchbay Engine:
-      * Start Points (GPIO PinState, Telos VX Call State, Audio Silence Sensor,
-        Memory Slot Value, Timer Elapsed/Active Window)
-      * List Translators (ordered switch-case rules, * wildcards, <NoChange>,
-        Regex.IsMatch, Regex.Match, Skip startup state, Recursion protection)
-      * Combiners (AND, OR, NAND, NOR, XOR, XNOR, NOT, PASSTHRU, RELAY,
-        EQUALITY, and millisecond DELAY with reset/bypass/cancel/clear options)
-      * Memory Slots (Latching, Standard, Numeric, String Builder, Timestamp,
-        Device Property Slot, Array Group)
-      * Timers & Calendar Scheduling Module:
-          - Timers (Day-of-Week recurring schedules, Interval ms, Date/Time)
-          - Resources (Target containers with color & default Start/End actions)
-          - Templates (One-Time / Recurring event blocks with Assigned-By-Resource)
-          - Calendars (Drag-and-drop Day / Week / Month / List visual schedule)
-      * End Points (Litt Segments, On-Air Light patterns, Console/xNode GPO,
-        Memory Slot actions, Timer control actions, native Swap toggle)
-  - Real-Time Livewire RTP Audio Silence Sensor & dBFS VU Metering
-  - Live Telos VX Engine Call/Line State Monitor (TCP Port 20510)
-  - Circular Audit Event Log with Plaintext Export & RFC-3164 UDP Syslog
+PULSEGRID — Broadcast Telemetry, Patchbay & Studio Signal Matrix
+FastAPI + asyncio backend for Yellowtec Litt 5-segment towers, Studio On-Air Lights
+(NotABotYet ON-AIR 85 / Titus BPL), Axia xNodes & Consoles (LWRP TCP port 93),
+Livewire RTP UDP Multicast & LWRP LVL Audio Metering, Telos VX Call Control,
+Memory Slots, Timers & Drag-and-Drop Calendar Scheduling, and UDP Syslog.
 """
 
 import asyncio
 import json
-import logging
 import math
 import os
 import re
@@ -39,746 +15,546 @@ import socket
 import struct
 import time
 import uuid
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, PlainTextResponse
-from pydantic import BaseModel
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logger = logging.getLogger("pulsegrid")
+# ---------------------------------------------------------------------------
+# Configuration & Persistence Paths
+# ---------------------------------------------------------------------------
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+STATE_FILE = DATA_DIR / "pulsegrid_state.json"
 
-DATA_DIR = os.environ.get("DATA_DIR", "/data")
-os.makedirs(DATA_DIR, exist_ok=True)
-STATE_FILE = os.path.join(DATA_DIR, "pulsegrid_state.json")
-
-app = FastAPI(title="PULSEGRID Broadcast Signal & Patchbay Controller", version="4.0.0")
-
-LITT_SEGMENTS = ["red", "yellow", "green", "blue", "white"]
-
-ONAIR85_MODES: Dict[str, Dict[str, Any]] = {
-    "off":             {"label": "Off (Standby)",     "mask": [False, False, False, False]},
-    "steady_on":       {"label": "Steady On",         "mask": [True,  False, False, False]},
-    "flashing":        {"label": "Flashing",          "mask": [False, True,  False, False]},
-    "triple_flash":    {"label": "Triple Flash",      "mask": [True,  True,  False, False]},
-    "fast_flash":      {"label": "Fast Flash",        "mask": [False, False, True,  False]},
-    "triple_strobe":   {"label": "Triple Strobe",     "mask": [True,  False, True,  False]},
-    "half_brightness": {"label": "Half Brightness",   "mask": [False, True,  True,  False]},
-    "quarter_bright":  {"label": "25% Brightness",    "mask": [True,  True,  True,  False]},
-    "pulse":           {"label": "Pulse",             "mask": [False, False, False, True]},
-    "heartbeat":       {"label": "Heartbeat",         "mask": [True,  False, False, True]},
-    "double_pulse":    {"label": "Double Pulse",      "mask": [False, True,  False, True]},
-    "around_world":    {"label": "Around the World",  "mask": [True,  True,  False, True]},
-    "slow_flash":      {"label": "Slow Flash",        "mask": [False, False, True,  True]},
-    "blink":           {"label": "Blink",             "mask": [True,  False, True,  True]},
-    "crazy_flash":     {"label": "Crazy Flash",       "mask": [False, True,  True,  True]},
-    "sos":             {"label": "SOS",               "mask": [True,  True,  True,  True]},
+ONAIR85_MODES: Dict[str, Tuple[str, List[bool]]] = {
+    "off":             ("Off (Standby)",    [False, False, False, False]),
+    "steady_on":       ("Steady On",        [True,  False, False, False]),
+    "flashing":        ("Flashing",         [False, True,  False, False]),
+    "triple_flash":    ("Triple Flash",     [True,  True,  False, False]),
+    "fast_flash":      ("Fast Flash",       [False, False, True,  False]),
+    "triple_strobe":   ("Triple Strobe",    [True,  False, True,  False]),
+    "half_brightness": ("Half Brightness",  [False, True,  True,  False]),
+    "quarter_bright":  ("25% Brightness",   [True,  True,  True,  False]),
+    "pulse":           ("Pulse",            [False, False, False, True]),
+    "heartbeat":       ("Heartbeat",        [True,  False, False, True]),
+    "double_pulse":    ("Double Pulse",     [False, True,  False, True]),
+    "around_world":    ("Around the World", [True,  True,  False, True]),
+    "slow_flash":      ("Slow Flash",       [False, False, True,  True]),
+    "blink":           ("Blink",            [True,  False, True,  True]),
+    "crazy_flash":     ("Crazy Flash",      [False, True,  True,  True]),
+    "sos":             ("SOS",              [True,  True,  True,  True]),
 }
 
 
-# ---------------------------------------------------------------------------
-# Persistent State Store
-# ---------------------------------------------------------------------------
-class StateStore:
-    def __init__(self) -> None:
-        self.devices: List[Dict[str, Any]] = []
-        self.flows: List[Dict[str, Any]] = []
-        self.patch_views: List[str] = ["All Patches", "Studios", "On-Air Tallies"]
-        self.memory_slots: List[Dict[str, Any]] = []
-        self.timers: List[Dict[str, Any]] = []
-        self.timer_cleanup_days: int = -1
-        self.sched_resources: List[Dict[str, Any]] = []
-        self.sched_templates: List[Dict[str, Any]] = []
-        self.sched_calendars: List[Dict[str, Any]] = []
-        self.syslog: Dict[str, Any] = {"enabled": False, "host": "", "port": 514}
-        self.logs: List[Dict[str, Any]] = []
-        self.load()
+def default_state() -> Dict[str, Any]:
+    return {
+        "devices": [],
+        "patch_views": ["All Patches", "Studios", "On-Air Tallies"],
+        "flows": [],
+        "memory_slots": [],
+        "timers": [],
+        "sched_resources": [],
+        "sched_templates": [],
+        "sched_calendars": [
+            {
+                "id": "cal-default",
+                "name": "AirChains",
+                "description": "Primary broadcast airchain & studio schedule",
+                "resource_ids": [],
+                "template_ids": [],
+            }
+        ],
+        "syslog": {"enabled": False, "host": "", "port": 514},
+    }
 
-    def load(self) -> None:
-        if os.path.exists(STATE_FILE):
-            try:
-                with open(STATE_FILE, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                self.devices = data.get("devices", [])
-                self.flows = data.get("flows", [])
-                self.patch_views = data.get("patch_views", self.patch_views)
-                self.memory_slots = data.get("memory_slots", [])
-                self.timers = data.get("timers", [])
-                self.timer_cleanup_days = int(data.get("timer_cleanup_days", -1))
-                self.sched_resources = data.get("sched_resources", [])
-                self.sched_templates = data.get("sched_templates", [])
-                self.sched_calendars = data.get("sched_calendars", [])
-                self.syslog = data.get("syslog", self.syslog)
-            except Exception as exc:
-                logger.warning("Failed loading state file: %s", exc)
 
-        if not self.sched_resources:
-            self.sched_resources = [
-                {
-                    "id": "res-airchain-1",
-                    "name": "AirChain1",
-                    "description": "Air chain 1 program source",
-                    "color": "#16a34a",
-                    "start_slot_id": "",
-                    "start_value": "",
-                    "end_slot_id": "",
-                    "end_value": "Automation",
-                },
-                {
-                    "id": "res-airchain-2",
-                    "name": "AirChain2",
-                    "description": "Air chain 2 program source",
-                    "color": "#0284c7",
-                    "start_slot_id": "",
-                    "start_value": "",
-                    "end_slot_id": "",
-                    "end_value": "Automation",
-                },
-            ]
-        if not self.sched_templates:
-            self.sched_templates = [
-                {
-                    "id": "tpl-studio-1",
-                    "name": "Studio1_Live",
-                    "description": "Route Studio 1 to Air",
-                    "color": "#16a34a",
-                    "color_by_resource": True,
-                    "timer_type": "one_time",
-                    "days": [1, 2, 3, 4, 5],
-                    "duration": "02:00:00",
-                    "start_prop_by_res": True,
-                    "start_slot_id": "",
-                    "start_val_by_res": False,
-                    "start_value": "Studio 1",
-                    "end_prop_by_res": True,
-                    "end_slot_id": "",
-                    "end_val_by_res": True,
-                    "end_value": "",
-                },
-                {
-                    "id": "tpl-syndicated",
-                    "name": "Syndicated_Feed",
-                    "description": "Recurring weekday syndicated block",
-                    "color": "#9333ea",
-                    "color_by_resource": False,
-                    "timer_type": "recurring",
-                    "days": [1, 2, 3, 4, 5],
-                    "duration": "01:00:00",
-                    "start_prop_by_res": True,
-                    "start_slot_id": "",
-                    "start_val_by_res": False,
-                    "start_value": "Syndicated",
-                    "end_prop_by_res": True,
-                    "end_slot_id": "",
-                    "end_val_by_res": True,
-                    "end_value": "",
-                },
-            ]
-        if not self.sched_calendars:
-            self.sched_calendars = [
-                {
-                    "id": "cal-airchains",
-                    "name": "AirChains",
-                    "description": "Studio program sources & automated schedules",
-                    "resource_ids": ["res-airchain-1", "res-airchain-2"],
-                    "template_ids": ["tpl-studio-1", "tpl-syndicated"],
-                }
-            ]
-
-    def save(self) -> None:
+def load_state() -> Dict[str, Any]:
+    if STATE_FILE.exists():
         try:
-            with open(STATE_FILE, "w", encoding="utf-8") as fh:
-                json.dump(
-                    {
-                        "devices": self.devices,
-                        "flows": self.flows,
-                        "patch_views": self.patch_views,
-                        "memory_slots": self.memory_slots,
-                        "timers": self.timers,
-                        "timer_cleanup_days": self.timer_cleanup_days,
-                        "sched_resources": self.sched_resources,
-                        "sched_templates": self.sched_templates,
-                        "sched_calendars": self.sched_calendars,
-                        "syslog": self.syslog,
-                    },
-                    fh,
-                    indent=2,
-                )
-        except Exception as exc:
-            logger.error("Failed saving state: %s", exc)
-
-    def add_log(self, category: str, message: str, level: str = "INFO") -> None:
-        entry = {
-            "ts": datetime.now().strftime("%H:%M:%S.%f")[:-3],
-            "level": level,
-            "category": category,
-            "message": message,
-        }
-        self.logs.append(entry)
-        if len(self.logs) > 300:
-            self.logs = self.logs[-300:]
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            base = default_state()
+            base.update(raw)
+            return base
+        except Exception:
+            pass
+    return default_state()
 
 
-store = StateStore()
+def save_state(state: Dict[str, Any]) -> None:
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(STATE_FILE)
 
 
 # ---------------------------------------------------------------------------
-# WebSocket Connection Manager
+# Helpers: Livewire Channel -> Multicast IP & Local NIC Resolution
 # ---------------------------------------------------------------------------
-class ConnectionManager:
-    def __init__(self) -> None:
-        self.active: List[WebSocket] = []
-
-    async def connect(self, ws: WebSocket) -> None:
-        await ws.accept()
-        self.active.append(ws)
-
-    def disconnect(self, ws: WebSocket) -> None:
-        if ws in self.active:
-            self.active.remove(ws)
-
-    async def broadcast(self, payload: Dict[str, Any]) -> None:
-        if not self.active:
-            return
-        text = json.dumps(payload)
-        dead: List[WebSocket] = []
-        for ws in list(self.active):
-            try:
-                await ws.send_text(text)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.disconnect(ws)
+def livewire_channel_to_multicast(channel_or_ip: str) -> Optional[str]:
+    val = (channel_or_ip or "").strip()
+    if not val:
+        return None
+    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", val):
+        return val
+    try:
+        ch = int(val)
+        if 1 <= ch <= 65535:
+            hi = (ch >> 8) & 0xFF
+            lo = ch & 0xFF
+            return f"239.192.{hi}.{lo}"
+    except ValueError:
+        pass
+    return None
 
 
-ws_manager = ConnectionManager()
+def get_local_interface_ip(target_host: str) -> str:
+    """Resolve the local NIC IP used to reach the Livewire/studio subnet."""
+    if not target_host:
+        return "0.0.0.0"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((target_host, 93))
+        local_ip = s.getsockname()[0]
+        s.close()
+        return local_ip
+    except Exception:
+        return "0.0.0.0"
 
 
 # ---------------------------------------------------------------------------
-# Hardware Protocol Managers (Axia LWRP, Livewire Audio, Telos VX)
+# Circular Event Logger + Optional UDP Syslog Forwarder
 # ---------------------------------------------------------------------------
-def parse_logic_port_number(port_str: Any) -> int:
-    m = re.search(r"(\d+)", str(port_str or "1"))
-    return int(m.group(1)) if m else 1
+class EventLogger:
+    def __init__(self, max_entries: int = 400):
+        self.entries: List[Dict[str, str]] = []
+        self.max_entries = max_entries
+        self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def log(self, category: str, message: str, level: str = "INFO", syslog_cfg: Optional[Dict[str, Any]] = None) -> None:
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S.%f")[:-3]
+        entry = {"ts": ts, "level": level, "category": category, "message": message}
+        self.entries.append(entry)
+        if len(self.entries) > self.max_entries:
+            self.entries.pop(0)
+        if syslog_cfg and syslog_cfg.get("enabled") and syslog_cfg.get("host"):
+            self.send_syslog(syslog_cfg["host"], int(syslog_cfg.get("port", 514)), f"[{level}] [{category}] {message}")
+
+    def send_syslog(self, host: str, port: int, text: str) -> None:
+        try:
+            iso_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            pkt = f"<14>1 {iso_ts} pulsegrid - - - {text}".encode("utf-8", errors="replace")
+            self._udp_sock.sendto(pkt, (host, port))
+        except Exception:
+            pass
 
 
+# ---------------------------------------------------------------------------
+# Axia LWRP Connection Manager (TCP Port 93 — GPIO + LVL Audio Metering)
+# ---------------------------------------------------------------------------
 class LwrpManager:
-    def __init__(self) -> None:
-        self.gpi_states: Dict[str, Dict[int, Dict[int, bool]]] = {}
-        self.tasks: Dict[str, asyncio.Task] = {}
+    def __init__(self, controller: "PulseGridController"):
+        self.ctrl = controller
+        self.connections: Dict[str, asyncio.Task] = {}
+        self.writers: Dict[str, asyncio.StreamWriter] = {}
+        self.last_gpo_mask: Dict[Tuple[str, str], str] = {}
 
     def sync_connections(self) -> None:
-        hosts: Dict[str, int] = {}
-        for d in store.devices:
-            if d.get("host"):
-                hosts[d["host"]] = int(d.get("port", 93))
-        for f in store.flows:
-            for n in f.get("nodes", []):
-                cfg = n.get("config", {})
-                if n.get("kind") == "input" and cfg.get("source_type") == "gpi" and cfg.get("host"):
-                    hosts.setdefault(cfg["host"], 93)
+        devices = self.ctrl.state.get("devices", [])
+        wanted_ids = {d["id"] for d in devices}
+        for dev_id in list(self.connections.keys()):
+            if dev_id not in wanted_ids:
+                self.connections[dev_id].cancel()
+                del self.connections[dev_id]
+                self.writers.pop(dev_id, None)
+        for dev in devices:
+            dev_id = dev["id"]
+            if dev_id not in self.connections or self.connections[dev_id].done():
+                self.connections[dev_id] = asyncio.create_task(self._device_loop(dev_id))
 
-        for host in list(self.tasks.keys()):
-            if host not in hosts:
-                self.tasks[host].cancel()
-                del self.tasks[host]
-        for host, port in hosts.items():
-            if host not in self.tasks or self.tasks[host].done():
-                self.tasks[host] = asyncio.create_task(self._poll_host(host, port))
-
-    async def _poll_host(self, host: str, port: int) -> None:
+    async def _device_loop(self, dev_id: str) -> None:
         while True:
-            try:
-                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.0)
-                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\n")
-                await writer.drain()
-                for d in store.devices:
-                    if d.get("host") == host:
-                        d["connected"] = True
-                await broadcast_full_state()
-                while True:
-                    line_b = await reader.readline()
-                    if not line_b:
-                        break
-                    line = line_b.decode("utf-8", errors="ignore").strip()
-                    if line.startswith("GPI "):
-                        parts = line.split()
-                        if len(parts) >= 3 and parts[1].isdigit():
-                            p_num = int(parts[1])
-                            mask = parts[2]
-                            self.gpi_states.setdefault(host, {})[p_num] = {
-                                idx + 1: (ch.lower() == "l") for idx, ch in enumerate(mask[:5])
-                            }
-                            for d in store.devices:
-                                if d.get("host") == host and parse_logic_port_number(d.get("gpio_port")) == p_num:
-                                    d["gpi_states"] = {str(k): v for k, v in self.gpi_states[host][p_num].items()}
-                            await evaluate_all_flows()
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                for d in store.devices:
-                    if d.get("host") == host:
-                        d["connected"] = False
-                await asyncio.sleep(4.0)
+            dev = next((d for d in self.ctrl.state.get("devices", []) if d["id"] == dev_id), None)
+            if not dev:
+                return
+            host = dev.get("host", "").strip()
+            port = int(dev.get("port", 93))
+            if not host:
+                dev["connected"] = False
+                await asyncio.sleep(3)
+                continue
 
-    async def push_all_outputs(self) -> None:
-        for d in store.devices:
-            if d.get("enable_gpio", True) and d.get("host"):
-                host = d["host"]
-                port = int(d.get("port", 93))
-                p_num = parse_logic_port_number(d.get("gpio_port", "1"))
-                active_low = bool(d.get("active_low", True))
-                pins = d.get("pin_states", {})
-                chars = []
-                for p in range(1, 6):
-                    on = bool(pins.get(str(p), False))
-                    chars.append(("l" if active_low else "h") if on else ("h" if active_low else "l"))
-                cmd = f"LOGIN\r\nGPO {p_num} {''.join(chars)}\r\n".encode("ascii")
+            reader = None
+            writer = None
+            try:
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=4.0)
+                self.writers[dev_id] = writer
+                if not dev.get("connected"):
+                    dev["connected"] = True
+                    self.ctrl.logger.log("LWRP", f"Connected to {dev['name']} ({host}:{port})", "INFO", self.ctrl.state.get("syslog"))
+
+                # Authenticate & subscribe to GPI/GPO state changes + Audio LVL updates
+                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD LVL\r\nLVL\r\n")
+                await writer.drain()
+                self.last_gpo_mask = {k: v for k, v in self.last_gpo_mask.items() if k[0] != dev_id}
+                await self.ctrl.evaluate_and_apply()
+
+                poller = asyncio.create_task(self._lvl_poll_loop(dev_id, writer))
                 try:
-                    _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.5)
-                    writer.write(cmd)
-                    await writer.drain()
+                    while True:
+                        line_bytes = await reader.readline()
+                        if not line_bytes:
+                            break
+                        line = line_bytes.decode("utf-8", errors="replace").strip()
+                        if line:
+                            await self._handle_lwrp_line(dev, line)
+                finally:
+                    poller.cancel()
+            except asyncio.CancelledError:
+                if writer:
                     writer.close()
+                return
+            except Exception as exc:
+                if dev.get("connected", True):
+                    dev["connected"] = False
+                    self.ctrl.logger.log("LWRP", f"Disconnected from {dev['name']} ({host}:{port}): {exc}", "WARN", self.ctrl.state.get("syslog"))
+            finally:
+                self.writers.pop(dev_id, None)
+                if writer:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+            await asyncio.sleep(4.0)
+
+    async def _lvl_poll_loop(self, dev_id: str, writer: asyncio.StreamWriter) -> None:
+        """Periodically poll LWRP LVL meters when Audio monitoring is enabled."""
+        try:
+            while True:
+                dev = next((d for d in self.ctrl.state.get("devices", []) if d["id"] == dev_id), None)
+                if dev and dev.get("enable_audio"):
+                    writer.write(b"LVL\r\n")
+                    await writer.drain()
+                await asyncio.sleep(0.35)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def _handle_lwrp_line(self, dev: Dict[str, Any], line: str) -> None:
+        # Parse GPI <port> <5-char mask> (e.g., GPI 1 lHHHH)
+        m_gpi = re.match(r"^GPI\s+(\S+)\s+([lLhHxX]{5})", line)
+        if m_gpi:
+            port_str, mask = m_gpi.group(1), m_gpi.group(2)
+            active_low = dev.get("active_low", True)
+            gpi_states = dev.setdefault("gpi_states", {str(i): False for i in range(1, 6)})
+            for idx, ch in enumerate(mask, start=1):
+                is_active = (ch == "l") if active_low else (ch == "H")
+                gpi_states[str(idx)] = is_active
+            self.ctrl.gpi_cache[(dev["host"], str(port_str))] = {i: gpi_states[str(i)] for i in range(1, 6)}
+            await self.ctrl.evaluate_and_apply()
+            return
+
+        # Parse GPO <port> <5-char mask>
+        m_gpo = re.match(r"^GPO\s+(\S+)\s+([lLhHxX]{5})", line)
+        if m_gpo:
+            mask = m_gpo.group(2)
+            active_low = dev.get("active_low", True)
+            pin_states = dev.setdefault("pin_states", {str(i): False for i in range(1, 6)})
+            for idx, ch in enumerate(mask, start=1):
+                pin_states[str(idx)] = (ch == "l") if active_low else (ch == "H")
+            return
+
+        # Parse LWRP Audio Level: LVL SRC <ch> L:<db> R:<db> or LVL DST <ch> ...
+        if line.startswith("LVL "):
+            db_matches = re.findall(r"[LR]:(-?\d+(?:\.\d+)?)", line)
+            if db_matches:
+                peak_db = max(float(v) for v in db_matches)
+                # LWRP reports tenths of dB on some firmware or dBFS directly
+                if peak_db < -120.0:
+                    peak_db = peak_db / 10.0
+                peak_db = max(-60.0, min(0.0, peak_db))
+                dev["audio_db"] = round(peak_db, 1)
+                dev["_last_lwrp_lvl_ts"] = time.monotonic()
+
+    async def set_gpo_pins(self, dev: Dict[str, Any], desired_pins: Dict[int, bool]) -> None:
+        if dev.get("enable_gpio") is False:
+            return
+        dev_id = dev["id"]
+        port_str = str(dev.get("gpio_port", "1")).strip() or "1"
+        active_low = dev.get("active_low", True)
+        chars = []
+        for p in range(1, 6):
+            on = bool(desired_pins.get(p, False))
+            if active_low:
+                chars.append("l" if on else "H")
+            else:
+                chars.append("H" if on else "l")
+        mask = "".join(chars)
+        cache_key = (dev_id, port_str)
+        if self.last_gpo_mask.get(cache_key) == mask:
+            return
+        self.last_gpo_mask[cache_key] = mask
+
+        writer = self.writers.get(dev_id)
+        if writer and not writer.is_closing():
+            try:
+                cmd = f"GPO {port_str} {mask}\r\n".encode("utf-8")
+                writer.write(cmd)
+                await writer.drain()
+            except Exception as exc:
+                self.ctrl.logger.log("LWRP", f"Failed sending GPO to {dev['name']}: {exc}", "ERROR", self.ctrl.state.get("syslog"))
+
+
+# ---------------------------------------------------------------------------
+# Livewire RTP UDP Multicast Audio Monitor (Port 5004)
+# ---------------------------------------------------------------------------
+class LivewireAudioMonitor:
+    def __init__(self, controller: "PulseGridController"):
+        self.ctrl = controller
+        self.tasks: Dict[str, asyncio.Task] = {}
+        self.stream_levels: Dict[str, float] = {}
+        self.last_packet_ts: Dict[str, float] = {}
+
+    def sync_streams(self) -> None:
+        needed: Dict[str, str] = {}
+        for dev in self.ctrl.state.get("devices", []):
+            if dev.get("enable_audio") and dev.get("lw_channel"):
+                stream_key = str(dev["lw_channel"]).strip()
+                needed[stream_key] = dev.get("host", "")
+        for flow in self.ctrl.state.get("flows", []):
+            for node in flow.get("nodes", []):
+                if node.get("kind") == "input" and node.get("config", {}).get("source_type") == "silence":
+                    src = str(node.get("config", {}).get("sil_src", "")).strip()
+                    if src and src not in needed:
+                        needed[src] = ""
+
+        for key in list(self.tasks.keys()):
+            if key not in needed:
+                self.tasks[key].cancel()
+                del self.tasks[key]
+        for key, ref_host in needed.items():
+            if key not in self.tasks or self.tasks[key].done():
+                self.tasks[key] = asyncio.create_task(self._listen_stream(key, ref_host))
+
+    async def _listen_stream(self, stream_key: str, ref_host: str) -> None:
+        mcast_ip = livewire_channel_to_multicast(stream_key)
+        if not mcast_ip:
+            return
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except Exception:
+                pass
+            sock.bind(("0.0.0.0", 5004))
+
+            # Join multicast on the Livewire interface (fallback to 0.0.0.0)
+            iface_ip = get_local_interface_ip(ref_host) if ref_host else "0.0.0.0"
+            try:
+                mreq = socket.inet_aton(mcast_ip) + socket.inet_aton(iface_ip)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except Exception:
+                mreq = socket.inet_aton(mcast_ip) + socket.inet_aton("0.0.0.0")
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+
+            sock.setblocking(False)
+            loop = asyncio.get_running_loop()
+
+            while True:
+                data = await loop.sock_recv(sock, 2048)
+                # Standard RTP header is 12 bytes; Livewire 24-bit PCM samples follow
+                if len(data) > 24:
+                    payload = data[12:]
+                    sample_count = len(payload) // 3
+                    if sample_count > 0:
+                        sq_sum = 0.0
+                        step = max(1, sample_count // 48)
+                        used = 0
+                        for i in range(0, sample_count * 3 - 2, step * 3):
+                            raw24 = (payload[i] << 16) | (payload[i + 1] << 8) | payload[i + 2]
+                            if raw24 & 0x800000:
+                                raw24 -= 0x1000000
+                            norm = raw24 / 8388608.0
+                            sq_sum += norm * norm
+                            used += 1
+                        if used > 0:
+                            rms = math.sqrt(sq_sum / used)
+                            db = 20.0 * math.log10(max(rms, 1e-4))
+                            db = max(-60.0, min(0.0, round(db, 1)))
+                            self.stream_levels[stream_key] = db
+                            self.last_packet_ts[stream_key] = time.monotonic()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        finally:
+            if sock:
+                try:
+                    sock.close()
                 except Exception:
                     pass
 
+    def get_stream_db(self, dev: Optional[Dict[str, Any]], stream_key: str) -> float:
+        now = time.monotonic()
+        # 1) Livewire UDP multicast packets received within last 1.5s
+        if stream_key in self.last_packet_ts and (now - self.last_packet_ts[stream_key]) < 1.5:
+            return self.stream_levels.get(stream_key, -60.0)
+        # 2) Real-time LWRP LVL telemetry received over TCP port 93 within last 2.0s
+        if dev and (now - float(dev.get("_last_lwrp_lvl_ts", 0.0))) < 2.0:
+            return float(dev.get("audio_db", -60.0))
+        return -60.0
 
-class AudioMonitor:
-    def __init__(self) -> None:
-        self.channel_db: Dict[str, float] = {}
-        self.silent_since: Dict[str, Optional[float]] = {}
-        self.tasks: Dict[str, asyncio.Task] = {}
 
-    @staticmethod
-    def _stream_to_multicast(stream_str: str) -> Optional[str]:
-        s = str(stream_str or "").strip()
-        if not s:
-            return None
-        if re.match(r"^\d+\.\d+\.\d+\.\d+$", s):
-            return s
-        if s.isdigit():
-            ch = int(s)
-            if 1 <= ch <= 65535:
-                return f"239.192.{(ch >> 8) & 0xFF}.{ch & 0xFF}"
-        return None
+# ---------------------------------------------------------------------------
+# Main PULSEGRID Controller Engine
+# ---------------------------------------------------------------------------
+class PulseGridController:
+    def __init__(self):
+        self.state: Dict[str, Any] = load_state()
+        self.logger = EventLogger()
+        self.lwrp = LwrpManager(self)
+        self.audio = LivewireAudioMonitor(self)
+        self.ws_clients: List[WebSocket] = []
+        self.gpi_cache: Dict[Tuple[str, str], Dict[int, bool]] = {}
+        self.sim_inputs: Dict[str, bool] = {}
+        self.silence_since: Dict[str, float] = {}
+        self.endpoint_prev_trigger: Dict[str, bool] = {}
 
-    def sync_streams(self) -> None:
-        streams: Dict[str, str] = {}
-        for d in store.devices:
-            if d.get("enable_audio") and d.get("lw_channel"):
-                ch_key = str(d["lw_channel"]).strip()
-                mcast = self._stream_to_multicast(ch_key)
-                if mcast:
-                    streams[ch_key] = mcast
-        for f in store.flows:
-            for n in f.get("nodes", []):
-                cfg = n.get("config", {})
-                if n.get("kind") == "input" and cfg.get("source_type") == "silence" and cfg.get("sil_src"):
-                    ch_key = str(cfg["sil_src"]).strip()
-                    mcast = self._stream_to_multicast(ch_key)
-                    if mcast:
-                        streams[ch_key] = mcast
+    async def start(self) -> None:
+        self._apply_memory_startup_states()
+        self.lwrp.sync_connections()
+        self.audio.sync_streams()
+        asyncio.create_task(self._periodic_engine_loop())
+        self.logger.log("SYSTEM", "PULSEGRID Broadcast Telemetry & Patchbay Controller started", "INFO", self.state.get("syslog"))
 
-        for ch_key in list(self.tasks.keys()):
-            if ch_key not in streams:
-                self.tasks[ch_key].cancel()
-                del self.tasks[ch_key]
-        for ch_key, mcast in streams.items():
-            if ch_key not in self.tasks or self.tasks[ch_key].done():
-                self.tasks[ch_key] = asyncio.create_task(self._listen_multicast(ch_key, mcast))
+    def _apply_memory_startup_states(self) -> None:
+        for slot in self.state.get("memory_slots", []):
+            st = slot.get("startup_state", "LastKnown")
+            if st == "Blank":
+                slot["value"] = False if slot.get("type") == "latching" else ""
+            elif st == "StaticValue":
+                sv = slot.get("startup_value", "")
+                slot["value"] = self._to_bool(sv) if slot.get("type") == "latching" else sv
 
-    async def _listen_multicast(self, ch_key: str, mcast_ip: str) -> None:
-        loop = asyncio.get_running_loop()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind(("0.0.0.0", 5004))
-            mreq = struct.pack("4sl", socket.inet_aton(mcast_ip), socket.INADDR_ANY)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            sock.setblocking(False)
-            store.add_log("AUDIO", f"Subscribed Livewire RTP stream {ch_key} ({mcast_ip}:5004)")
-            last_ui_push = 0.0
-            while True:
-                data = await loop.sock_recv(sock, 2048)
-                if len(data) <= 12:
-                    continue
-                payload = data[12:]
-                sample_count = len(payload) // 2
-                if sample_count <= 0:
-                    continue
-                samples = struct.unpack(f">{sample_count}h", payload[: sample_count * 2])
-                rms = math.sqrt(sum(s * s for s in samples) / sample_count)
-                db = 20.0 * math.log10(rms / 32768.0) if rms > 1.0 else -60.0
-                db = max(-60.0, min(0.0, db))
-                self.channel_db[ch_key] = db
-                for d in store.devices:
-                    if str(d.get("lw_channel", "")).strip() == ch_key:
-                        d["audio_db"] = round(db, 1)
-                now = time.time()
-                if now - last_ui_push >= 0.25:
-                    last_ui_push = now
-                    await evaluate_all_flows()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.debug("Livewire RTP listener error (%s): %s", mcast_ip, exc)
-        finally:
+    async def _periodic_engine_loop(self) -> None:
+        while True:
             try:
-                sock.close()
+                now_dt = datetime.now()
+                dow = (now_dt.weekday() + 1) % 7  # Sun=0 .. Sat=6
+                hhmmss = now_dt.strftime("%H:%M:%S")
+                for tmr in self.state.get("timers", []):
+                    if not tmr.get("enabled", True) or tmr.get("timer_type") == "interval":
+                        continue
+                    next_elapsed = False
+                    if tmr.get("timer_type") in ("day_of_week", "recurring_resource"):
+                        days = tmr.get("days", [])
+                        st = tmr.get("start_time", "00:00:00")
+                        et = tmr.get("end_time", "23:59:59")
+                        next_elapsed = (dow in days) and (st <= hhmmss < et)
+                    elif tmr.get("timer_type") in ("date_time", "resource_event"):
+                        st_s = tmr.get("start_dt", "")
+                        et_s = tmr.get("end_dt", "")
+                        if st_s and et_s:
+                            now_iso = now_dt.strftime("%Y-%m-%dT%H:%M")
+                            next_elapsed = (st_s[:16] <= now_iso < et_s[:16])
+                    if bool(tmr.get("elapsed", False)) != next_elapsed:
+                        tmr["elapsed"] = next_elapsed
+                        tmr["elapsed_end"] = not next_elapsed
+                        self.logger.log("TIMER", f"Schedule '{tmr['name']}' -> {'ACTIVE' if next_elapsed else 'ENDED'}", "INFO", self.state.get("syslog"))
+
+                # Update live audio dBFS meters for every audio-enabled device
+                for dev in self.state.get("devices", []):
+                    if dev.get("enable_audio") and dev.get("lw_channel"):
+                        dev["audio_db"] = self.audio.get_stream_db(dev, str(dev["lw_channel"]).strip())
+
+                await self.evaluate_and_apply()
+                await self.broadcast_state()
             except Exception:
                 pass
+            await asyncio.sleep(0.35)
 
+    @staticmethod
+    def _to_bool(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        return str(val).strip().lower() in ("true", "1", "on", "low", "l", "yes", "active", "ringing", "on_air", "audiosilent")
 
-class VxMonitor:
-    def __init__(self) -> None:
-        self.line_states: Dict[str, str] = {}
+    def _get_start_point_value(self, node: Dict[str, Any]) -> Tuple[str, bool]:
+        if node.get("enabled") is False:
+            return ("Disabled", False)
+        nid = node["id"]
+        cfg = node.get("config", {})
+        src = cfg.get("source_type", "gpi")
+        sim = bool(self.sim_inputs.get(nid, False))
 
-    def sync_engines(self) -> None:
-        pass
+        if src == "memory_slot":
+            slot = next((m for m in self.state.get("memory_slots", []) if m["id"] == cfg.get("memory_slot_id")), None)
+            if not slot:
+                return ("False", False)
+            if slot.get("type") == "latching":
+                b = bool(slot.get("value", False)) or sim
+                return ("True" if b else "False", b)
+            raw = str(slot.get("value", ""))
+            return (raw, self._to_bool(raw) or sim)
 
+        if src == "timer":
+            tmr = next((t for t in self.state.get("timers", []) if t["id"] == cfg.get("timer_id")), None)
+            prop = cfg.get("timer_prop", "Elapsed")
+            active = sim or (bool(tmr.get("elapsed_end" if prop == "ElapsedEnd" else "elapsed", False)) if tmr else False)
+            return ("True" if active else "False", active)
 
-lwrp_manager = LwrpManager()
-audio_monitor = AudioMonitor()
-vx_monitor = VxMonitor()
-
-
-# ---------------------------------------------------------------------------
-# Pulsegrid Patchbay & Scheduling Evaluation Engine
-# ---------------------------------------------------------------------------
-delay_last_raw: Dict[str, str] = {}
-delay_output_state: Dict[str, str] = {}
-delay_tasks: Dict[str, asyncio.Task] = {}
-endpoint_prev_trigger: Dict[str, bool] = {}
-interval_timer_tasks: Dict[str, asyncio.Task] = {}
-sim_inputs: Dict[str, bool] = {}
-
-
-def to_bool_value(val: Any) -> bool:
-    if isinstance(val, bool):
-        return val
-    s = str(val or "").strip().lower()
-    return s in {"true", "1", "on", "low", "l", "yes", "active", "ringing", "on_air", "audiosilent"}
-
-
-def recompute_string_builder_slots() -> None:
-    for slot in store.memory_slots:
-        if slot.get("type") == "array":
-            members = [m.get("name", "") for m in store.memory_slots if m.get("parent_id") == slot.get("id")]
-            slot["value"] = ", ".join(members)
-        elif slot.get("type") == "sap_property":
-            dev = next((d for d in store.devices if d.get("id") == slot.get("sap_device_id")), None)
-            if dev:
-                prop = slot.get("sap_prop", "connected")
-                slot["value"] = str(dev.get(prop, ""))
-        elif slot.get("type") == "string_builder":
-            names = [s.strip() for s in str(slot.get("included_slots", "")).split(",") if s.strip()]
-            out = str(slot.get("pattern") or "{0}")
-            for idx, n in enumerate(names):
-                found = next((m for m in store.memory_slots if m.get("name", "").lower() == n.lower()), None)
-                val = str(found.get("value", "")) if found else ""
-                out = out.replace(f"{{{idx}}}", val)
-            slot["value"] = out
-
-
-def format_duration_seconds(total_secs: float, pattern: str = "hh:mm:ss") -> str:
-    secs = max(0, int(round(total_secs)))
-    h = secs // 3600
-    m = (secs % 3600) // 60
-    s = secs % 60
-    if pattern == "mm:ss":
-        return f"{(secs // 60):02d}:{s:02d}"
-    return f"{h:02d}:{m:02d}:{s:02d}"
-
-
-def apply_memory_slot_action(slot: Dict[str, Any], action: str, incoming_val: str, rising_edge: bool) -> None:
-    if slot.get("type") == "array":
-        for member in store.memory_slots:
-            if member.get("parent_id") == slot.get("id"):
-                apply_memory_slot_action(member, action, incoming_val, rising_edge)
-        recompute_string_builder_slots()
-        return
-
-    if action == "set_value":
-        next_v: Any = to_bool_value(incoming_val) if slot.get("type") == "latching" else incoming_val
-        if slot.get("value") != next_v:
-            slot["value"] = next_v
-            recompute_string_builder_slots()
-            store.add_log("MEMORY", f"MemorySlot '{slot['name']}' set -> {slot['value']}")
-        return
-
-    if action == "convert_timestamp":
-        raw = str(incoming_val or "").strip().lower()
-        m_dur = re.match(r"^(\d+(?:\.\d+)?)\s*([hms]?)$", raw)
-        if m_dur:
-            num = float(m_dur.group(1))
-            unit = m_dur.group(2) or "s"
-            mult = 3600.0 if unit == "h" else (60.0 if unit == "m" else 1.0)
-            slot["value"] = format_duration_seconds(num * mult, slot.get("pattern") or "hh:mm:ss")
-            recompute_string_builder_slots()
-            store.add_log("MEMORY", f"ConvertTimeStamp '{slot['name']}' ({raw}) -> {slot['value']}")
-        return
-
-    if not rising_edge:
-        return
-
-    if action == "trigger" or slot.get("type") == "latching":
-        slot["value"] = not bool(slot.get("value", False))
-        recompute_string_builder_slots()
-        store.add_log("MEMORY", f"LatchingMemorySlot '{slot['name']}' toggled -> {slot['value']}")
-    elif action in ("increment", "decrement", "multiply", "divide", "divide_round", "round", "floor", "ceiling"):
-        try:
-            cur = float(slot.get("value", 0))
-        except (ValueError, TypeError):
-            cur = 0.0
-        try:
-            operand = float(incoming_val) if str(incoming_val).strip() not in ("", "True", "False") else 1.0
-        except ValueError:
-            operand = 1.0
-
-        if action == "increment":
-            cur += operand
-        elif action == "decrement":
-            cur -= operand
-        elif action == "multiply":
-            cur *= operand
-        elif action == "divide" and operand != 0:
-            cur = cur / operand
-        elif action == "divide_round" and operand != 0:
-            cur = round(cur / operand)
-        elif action == "round":
-            cur = round(operand)
-        elif action == "floor":
-            cur = math.floor(operand)
-        elif action == "ceiling":
-            cur = math.ceil(operand)
-
-        if cur == int(cur):
-            cur = int(cur)
-
-        m = re.match(r"^(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)$", str(slot.get("range", "")).strip())
-        if m:
-            min_v, max_v = float(m.group(1)), float(m.group(2))
-            if min_v == int(min_v):
-                min_v = int(min_v)
-            if max_v == int(max_v):
-                max_v = int(max_v)
-            loop = slot.get("loop_action", "Both")
-            if cur > max_v:
-                cur = min_v if loop in ("Both", "Forward") else max_v
-            elif cur < min_v:
-                cur = max_v if loop in ("Both", "Backward") else min_v
-        slot["value"] = cur
-        recompute_string_builder_slots()
-        store.add_log("MEMORY", f"NumericMemorySlot '{slot['name']}' {action} -> {cur}")
-    elif action in ("set_timestamp", "set_timestamp_plus"):
-        now = datetime.now()
-        if action == "set_timestamp_plus":
-            try:
-                add_ms = float(incoming_val)
-            except ValueError:
-                add_ms = 0.0
-            now = now + timedelta(milliseconds=add_ms)
-        pat = str(slot.get("pattern") or "").strip()
-        if pat == "hh:mm:ss" or slot.get("ts_format") == "time":
-            slot["value"] = now.strftime("%H:%M:%S")
-        else:
-            slot["value"] = now.strftime("%Y-%m-%d %H:%M:%S")
-        recompute_string_builder_slots()
-        store.add_log("MEMORY", f"TimeStampSlot '{slot['name']}' -> {slot['value']}")
-
-
-def start_interval_timer(tmr: Dict[str, Any]) -> None:
-    tid = tmr["id"]
-    if tid in interval_timer_tasks:
-        interval_timer_tasks[tid].cancel()
-    if not tmr.get("enabled", True):
-        return
-
-    async def _runner() -> None:
-        ms = max(100, int(tmr.get("interval_ms", 5000)))
-        while True:
-            await asyncio.sleep(ms / 1000.0)
-            if not tmr.get("enabled", True):
-                break
-            tmr["elapsed"] = True
-            store.add_log("TIMER", f"Interval Timer '{tmr['name']}' ELAPSED ({ms} ms)")
-            await evaluate_all_flows()
-            if tmr.get("autoreset"):
-                await asyncio.sleep(0.15)
-                tmr["elapsed"] = False
-                await evaluate_all_flows()
+        if src == "silence":
+            stream_key = str(cfg.get("sil_src", "")).strip()
+            thresh = float(cfg.get("sil_db", -50.0))
+            delay_sec = float(cfg.get("sil_delay", 10.0))
+            matching_dev = next((d for d in self.state.get("devices", []) if str(d.get("lw_channel", "")).strip() == stream_key), None)
+            cur_db = self.audio.get_stream_db(matching_dev, stream_key)
+            now = time.monotonic()
+            if cur_db <= thresh:
+                self.silence_since.setdefault(nid, now)
+                is_silent = sim or ((now - self.silence_since[nid]) >= delay_sec)
             else:
-                break
+                self.silence_since.pop(nid, None)
+                is_silent = sim
+            return ("AudioSilent" if is_silent else "AudioPresent", is_silent)
 
-    interval_timer_tasks[tid] = asyncio.create_task(_runner())
-
-
-def apply_timer_action(tmr: Dict[str, Any], action: str, active: bool, rising_edge: bool) -> None:
-    if action == "Enabled":
-        if bool(tmr.get("enabled")) != active:
-            tmr["enabled"] = active
-            if tmr.get("timer_type") == "interval":
-                if active:
-                    start_interval_timer(tmr)
-                else:
-                    if tmr["id"] in interval_timer_tasks:
-                        interval_timer_tasks[tmr["id"]].cancel()
-                    tmr["elapsed"] = False
-            store.add_log("TIMER", f"Timer '{tmr['name']}' Enabled -> {active}")
-        return
-    if not rising_edge:
-        return
-    if action == "Reset":
-        tmr["elapsed"] = False
-        if tmr.get("enabled") and tmr.get("timer_type") == "interval":
-            start_interval_timer(tmr)
-    elif action == "ResetStart":
-        tmr["elapsed"] = False
-        tmr["enabled"] = True
-        if tmr.get("timer_type") == "interval":
-            start_interval_timer(tmr)
-    elif action == "ResetStop":
-        tmr["enabled"] = False
-        tmr["elapsed"] = False
-        if tmr["id"] in interval_timer_tasks:
-            interval_timer_tasks[tmr["id"]].cancel()
-
-
-def get_start_point_value(node: Dict[str, Any]) -> tuple[str, bool]:
-    if not node.get("enabled", True):
-        return ("Disabled", False)
-    nid = node["id"]
-    cfg = node.get("config", {})
-    src = cfg.get("source_type", "gpi")
-    forced = bool(sim_inputs.get(nid, False))
-
-    if src == "memory_slot":
-        slot = next((m for m in store.memory_slots if m.get("id") == cfg.get("memory_slot_id")), None)
-        if not slot:
-            return ("False", False)
-        if slot.get("type") == "latching":
-            b = bool(slot.get("value", False)) or forced
-            return ("True" if b else "False", b)
-        raw = str(slot.get("value", ""))
-        return (raw, to_bool_value(raw) or forced)
-
-    if src == "timer":
-        tmr = next((t for t in store.timers if t.get("id") == cfg.get("timer_id")), None)
-        if not tmr:
-            return ("False", False)
-        prop = cfg.get("timer_prop", "Elapsed")
-        active = forced or bool(tmr.get("elapsed_end") if prop == "ElapsedEnd" else tmr.get("elapsed"))
-        return ("True" if active else "False", active)
-
-    if src == "gpi":
-        host = str(cfg.get("host", "")).strip()
-        p_num = parse_logic_port_number(cfg.get("gpi_port", "1"))
+        # Default: GPI PinState
+        host = cfg.get("host", "").strip()
+        port = str(cfg.get("gpi_port", "1")).strip() or "1"
         pin = int(cfg.get("gpi_pin", 1))
-        active_low = bool(cfg.get("active_low", True))
-        raw_is_low = lwrp_manager.gpi_states.get(host, {}).get(p_num, {}).get(pin, False)
-        triggered = forced or (raw_is_low if active_low else (not raw_is_low and host in lwrp_manager.gpi_states))
-        prop_val = ("Low" if active_low else "High") if triggered else ("High" if active_low else "Low")
-        return (prop_val, triggered)
+        active_low = cfg.get("active_low", True)
+        hw_active = self.gpi_cache.get((host, port), {}).get(pin, False)
+        triggered = sim or hw_active
+        val = ("Low" if active_low else "High") if triggered else ("High" if active_low else "Low")
+        return (val, triggered)
 
-    if src == "telos_vx":
-        host = str(cfg.get("vx_host", "")).strip()
-        show = str(cfg.get("vx_show", "")).strip()
-        line = int(cfg.get("vx_line", 1))
-        target = str(cfg.get("vx_state", "RINGING")).upper()
-        cur = vx_monitor.line_states.get(f"{host}:{show}:{line}", "IDLE")
-        active = forced or (cur == target)
-        return (target if active else cur, active)
+    def _match_rule(self, pattern: str, actual: str) -> Tuple[bool, str]:
+        pat = str(pattern or "*").strip()
+        val = str(actual or "").strip()
+        if pat == "*":
+            return (True, val)
+        m_rx = re.match(r"^Regex\.Match\((.*)\)$", pat, re.IGNORECASE)
+        if m_rx:
+            try:
+                found = re.search(m_rx.group(1), val, re.IGNORECASE)
+                return (bool(found), found.group(0) if found else "")
+            except re.error:
+                return (False, "")
+        m_is = re.match(r"^Regex\.IsMatch\((.*)\)$", pat, re.IGNORECASE)
+        if m_is:
+            try:
+                return (bool(re.search(m_is.group(1), val, re.IGNORECASE)), val)
+            except re.error:
+                return (False, "")
+        norm = lambda s: "low" if s.lower() in ("low", "l") else ("high" if s.lower() in ("high", "h") else s.lower())
+        return (norm(pat) == norm(val), val)
 
-    if src == "silence":
-        ch = str(cfg.get("sil_src", "1001")).strip()
-        thresh = float(cfg.get("sil_db", -50.0))
-        delay_s = float(cfg.get("sil_delay", 10.0))
-        db_now = audio_monitor.channel_db.get(ch, 0.0)
-        now_ts = time.time()
-        if db_now <= thresh:
-            audio_monitor.silent_since.setdefault(ch, now_ts)
-        else:
-            audio_monitor.silent_since[ch] = None
-        since = audio_monitor.silent_since.get(ch)
-        is_sil = forced or (since is not None and (now_ts - since) >= delay_s)
-        return ("AudioSilent" if is_sil else "AudioPresent", is_sil)
-
-    return ("True" if forced else "False", forced)
-
-
-def match_translator_rule(from_pat: str, actual: str) -> tuple[bool, str]:
-    pat = str(from_pat or "*").strip()
-    val = str(actual or "").strip()
-    if pat == "*":
-        return (True, val)
-    rx_match = re.match(r"^Regex\.Match\((.*)\)$", pat, re.IGNORECASE)
-    if rx_match:
-        try:
-            m = re.search(rx_match.group(1), val, re.IGNORECASE)
-            return (bool(m), m.group(0) if m else "")
-        except re.error:
-            return (False, "")
-    rx = re.match(r"^Regex\.IsMatch\((.*)\)$", pat, re.IGNORECASE)
-    if rx:
-        try:
-            return (bool(re.search(rx.group(1), val, re.IGNORECASE)), val)
-        except re.error:
-            return (False, "")
-
-    def norm(s: str) -> str:
-        l = s.lower()
-        if l in ("low", "l"):
-            return "low"
-        if l in ("high", "h"):
-            return "high"
-        return l
-
-    return (norm(pat) == norm(val), val)
-
-
-def resolve_translator_to(to_pat: str, matched_str: str) -> str:
-    to_s = str(to_pat or "*").strip()
-    if to_s == "*":
-        return str(matched_str or "")
-    if "*" in to_s:
-        return to_s.replace("*", str(matched_str or ""))
-    return to_s
-
-
-def eval_boolean_statement(expr: str, inc_bools: List[bool]) -> bool:
-    try:
-        parsed = str(expr or "IN1").upper()
-
-        def repl(m: re.Match) -> str:
-            idx = int(m.group(1)) - 1
-            return "True" if (0 <= idx < len(inc_bools) and inc_bools[idx]) else "False"
-
-        parsed = re.sub(r"\bIN(\d+)\b", repl, parsed)
-        parsed = re.sub(r"\bAND\b", " and ", parsed)
-        parsed = re.sub(r"\bOR\b", " or ", parsed)
-        parsed = re.sub(r"\bNOT\b", " not ", parsed)
-        parsed = re.sub(r"\bXOR\b", " != ", parsed)
-        if not re.match(r"^[TrueFalsandornot!=()\s]+$", parsed):
-            return bool(inc_bools[0]) if inc_bools else False
-        return bool(eval(parsed, {"__builtins__": {}}, {}))
-    except Exception:
-        return bool(inc_bools[0]) if inc_bools else False
-
-
-async def evaluate_all_flows() -> None:
-    for dev in store.devices:
-        dev["segment_states"] = {s: False for s in LITT_SEGMENTS}
-        dev["pin_states"] = {str(p): False for p in range(1, 6)}
-        dev["onair85_mode"] = "off"
-        dev["sign_active"] = False
-
-    for flow in store.flows:
-        if not flow.get("enabled", True):
-            continue
+    def _evaluate_flow(self, flow: Dict[str, Any]) -> Tuple[Dict[str, bool], Dict[str, str]]:
         nodes = flow.get("nodes", [])
         wires = flow.get("wires", [])
         node_map = {n["id"]: n for n in nodes}
@@ -787,338 +563,239 @@ async def evaluate_all_flows() -> None:
 
         for n in nodes:
             if n.get("kind") == "input":
-                val_s, bool_v = get_start_point_value(n)
-                values[n["id"]] = val_s
-                states[n["id"]] = bool_v
+                val, b = self._get_start_point_value(n)
+                values[n["id"]] = val
+                states[n["id"]] = b
             else:
                 values[n["id"]] = "False"
                 states[n["id"]] = False
 
         for _ in range(len(nodes) + 2):
             for n in nodes:
+                nid = n["id"]
                 kind = n.get("kind")
                 if kind == "input":
                     continue
-                if not n.get("enabled", True):
-                    values[n["id"]] = "Disabled"
-                    states[n["id"]] = False
+                if n.get("enabled") is False:
+                    states[nid] = False
+                    values[nid] = "Disabled"
                     continue
-
-                inc_ids = [
-                    w["from"]
-                    for w in wires
-                    if w.get("to") == n["id"] and w.get("from") in node_map and node_map[w["from"]].get("enabled", True)
-                ]
+                inc_ids = [w["from"] for w in wires if w["to"] == nid and w["from"] in node_map and node_map[w["from"]].get("enabled") is not False]
                 inc_bools = [states[i] for i in inc_ids]
                 inc_vals = [values[i] for i in inc_ids]
 
                 if kind == "output":
-                    states[n["id"]] = any(inc_bools)
-                    values[n["id"]] = inc_vals[0] if inc_vals else "False"
-
+                    states[nid] = any(inc_bools)
+                    values[nid] = inc_vals[0] if inc_vals else "False"
                 elif kind == "translator":
                     if not inc_ids:
-                        states[n["id"]] = False
-                        values[n["id"]] = "False"
+                        states[nid] = False
+                        values[nid] = "False"
                         continue
                     cfg = n.get("config", {})
-                    if cfg.get("tr_mode") == "statement":
-                        res = eval_boolean_statement(cfg.get("tr_expr", "IN1"), inc_bools)
-                        states[n["id"]] = res
-                        values[n["id"]] = "True" if res else "False"
-                    else:
-                        in_val = inc_vals[0]
-                        rules = cfg.get("rules") or [{"from": "Low", "to": "True"}, {"from": "*", "to": "False"}]
-                        for r in rules:
-                            matched, captured_sub = match_translator_rule(r.get("from", "*"), in_val)
-                            if matched:
-                                mapped = resolve_translator_to(r.get("to", "*"), captured_sub)
-                                if mapped.lower() != "<nochange>":
-                                    values[n["id"]] = mapped
-                                    states[n["id"]] = to_bool_value(mapped)
-                                break
-
+                    in_val = inc_vals[0]
+                    rules = cfg.get("rules") or [{"from": "Low", "to": "True"}, {"from": "*", "to": "False"}]
+                    for r in rules:
+                        ok, cap = self._match_rule(r.get("from", "*"), in_val)
+                        if ok:
+                            to_raw = str(r.get("to", "*")).strip()
+                            if to_raw.lower() != "<nochange>":
+                                out_val = cap if to_raw == "*" else to_raw.replace("*", cap)
+                                values[nid] = out_val
+                                states[nid] = self._to_bool(out_val)
+                            break
                 elif kind == "delay":
-                    nid = n["id"]
-                    raw_val = inc_vals[0] if inc_vals else "False"
-                    cfg = n.get("config", {})
-                    wait_ms = int(cfg.get("delay_ms", 1000))
-                    reset_on_change = cfg.get("reset_on_change", True)
-                    out_mode = cfg.get("output_value_mode", "start")
-                    cancel_val = str(cfg.get("cancel_value", "")).strip()
-                    bypass_vals = [b.strip().lower() for b in str(cfg.get("bypass_values", "")).splitlines() if b.strip()]
-                    clear_after = bool(cfg.get("clear_after", False))
-                    clear_val = str(cfg.get("clear_value", "False")).strip() or "False"
-
-                    if nid not in delay_last_raw:
-                        delay_last_raw[nid] = raw_val
-                        delay_output_state[nid] = raw_val
-                    elif delay_last_raw[nid] != raw_val:
-                        delay_last_raw[nid] = raw_val
-                        if cancel_val and raw_val.lower() == cancel_val.lower():
-                            if nid in delay_tasks:
-                                delay_tasks[nid].cancel()
-                        elif raw_val.lower() in bypass_vals:
-                            if nid in delay_tasks:
-                                delay_tasks[nid].cancel()
-                            delay_output_state[nid] = raw_val
-                            if clear_after:
-                                async def _clear_bypass(node_id: str = nid) -> None:
-                                    await asyncio.sleep(0.12)
-                                    delay_output_state[node_id] = clear_val
-                                    await evaluate_all_flows()
-
-                                delay_tasks[nid] = asyncio.create_task(_clear_bypass())
-                        elif reset_on_change or nid not in delay_tasks or delay_tasks[nid].done():
-                            if nid in delay_tasks:
-                                delay_tasks[nid].cancel()
-                            captured = raw_val
-
-                            async def _fire_delay(node_id: str = nid, start_v: str = captured) -> None:
-                                await asyncio.sleep(max(0, wait_ms) / 1000.0)
-                                delay_output_state[node_id] = (
-                                    delay_last_raw.get(node_id, start_v) if out_mode == "end" else start_v
-                                )
-                                await evaluate_all_flows()
-                                if clear_after:
-                                    await asyncio.sleep(0.12)
-                                    delay_output_state[node_id] = clear_val
-                                    await evaluate_all_flows()
-
-                            delay_tasks[nid] = asyncio.create_task(_fire_delay())
-
-                    cur_out = delay_output_state.get(nid, "False")
-                    values[nid] = cur_out
-                    states[nid] = to_bool_value(cur_out)
-
+                    states[nid] = inc_bools[0] if inc_bools else False
+                    values[nid] = inc_vals[0] if inc_vals else "False"
                 elif kind == "gate":
                     if not inc_ids:
-                        states[n["id"]] = False
-                        values[n["id"]] = "False"
+                        states[nid] = False
+                        values[nid] = "False"
                         continue
                     cfg = n.get("config", {})
-                    gtype = cfg.get("gate_type", "gate_and")
-                    if gtype == "passthrough":
-                        values[n["id"]] = inc_vals[0]
-                        states[n["id"]] = inc_bools[0]
-                    elif gtype == "relay":
+                    gt = cfg.get("gate_type", "gate_and")
+                    if gt == "passthrough":
+                        values[nid] = inc_vals[0]
+                        states[nid] = inc_bools[0]
+                    elif gt == "relay":
                         if inc_bools[0] and len(inc_vals) >= 2:
-                            values[n["id"]] = inc_vals[1]
-                            states[n["id"]] = inc_bools[1]
+                            values[nid] = inc_vals[1]
+                            states[nid] = inc_bools[1]
                         else:
-                            values[n["id"]] = "False"
-                            states[n["id"]] = False
-                    elif gtype == "equality":
+                            values[nid] = "False"
+                            states[nid] = False
+                    elif gt == "equality":
                         ci = cfg.get("case_insensitive", True)
-                        norm_fn = (lambda v: str(v).lower()) if ci else (lambda v: str(v))
-                        eq = len(inc_vals) >= 2 and all(norm_fn(v) == norm_fn(inc_vals[0]) for v in inc_vals)
-                        states[n["id"]] = eq
-                        values[n["id"]] = "True" if eq else "False"
+                        norm_eq = lambda v: str(v).lower() if ci else str(v)
+                        eq = len(inc_vals) >= 2 and all(norm_eq(v) == norm_eq(inc_vals[0]) for v in inc_vals)
+                        states[nid] = eq
+                        values[nid] = "True" if eq else "False"
                     else:
-                        if gtype == "gate_and":
+                        if gt == "gate_and":
                             res = all(inc_bools)
-                        elif gtype == "gate_or":
+                        elif gt == "gate_or":
                             res = any(inc_bools)
-                        elif gtype == "gate_nand":
+                        elif gt == "gate_nand":
                             res = not all(inc_bools)
-                        elif gtype == "gate_nor":
+                        elif gt == "gate_nor":
                             res = not any(inc_bools)
-                        elif gtype == "gate_xor":
+                        elif gt == "gate_xor":
                             res = (sum(1 for b in inc_bools if b) % 2) == 1
-                        elif gtype == "gate_xnor":
+                        elif gt == "gate_xnor":
                             res = all(b == inc_bools[0] for b in inc_bools)
-                        elif gtype == "gate_not":
+                        elif gt == "gate_not":
                             res = not inc_bools[0]
                         else:
                             res = all(inc_bools)
-                        states[n["id"]] = res
-                        values[n["id"]] = "True" if res else "False"
+                        states[nid] = res
+                        values[nid] = "True" if res else "False"
 
-        for n in nodes:
-            if n.get("kind") != "output" or not n.get("enabled", True):
+        return states, values
+
+    async def evaluate_and_apply(self) -> None:
+        devices = self.state.get("devices", [])
+        desired_by_dev: Dict[str, Dict[int, bool]] = {d["id"]: {i: False for i in range(1, 6)} for d in devices}
+
+        for d in devices:
+            d["segment_states"] = {s: False for s in ("red", "yellow", "green", "blue", "white")}
+            d["onair85_mode"] = "off"
+            d["sign_active"] = False
+
+        for flow in self.state.get("flows", []):
+            if not flow.get("enabled", True):
                 continue
-            nid = n["id"]
-            active = bool(states.get(nid, False))
-            incoming_val = values.get(nid, "False")
-            prev_edge = endpoint_prev_trigger.get(nid, False)
-            rising_edge = active and not prev_edge
-            endpoint_prev_trigger[nid] = active
-
-            cfg = n.get("config", {})
-            target_dev_id = cfg.get("device_id")
-
-            if target_dev_id == "__memory_slot__":
-                slot = next((m for m in store.memory_slots if m.get("id") == cfg.get("memory_slot_id")), None)
-                if slot:
-                    apply_memory_slot_action(slot, cfg.get("mem_action", "trigger"), incoming_val, rising_edge)
-                continue
-
-            if target_dev_id == "__timer__":
-                tmr = next((t for t in store.timers if t.get("id") == cfg.get("timer_id")), None)
-                if tmr:
-                    apply_timer_action(tmr, cfg.get("timer_action", "Enabled"), active, rising_edge)
-                continue
-
-            dev = next((d for d in store.devices if d.get("id") == target_dev_id), None)
-            if not dev:
-                continue
-            action = cfg.get("action", "follow")
-
-            if dev.get("device_type") == "titus_bpl":
-                if action == "swap":
-                    if rising_edge:
-                        dev["_swap_bpl"] = not dev.get("_swap_bpl", False)
-                    if not dev.get("_swap_bpl", False):
-                        continue
-                elif not active:
+            states, values = self._evaluate_flow(flow)
+            for n in flow.get("nodes", []):
+                if n.get("kind") != "output" or n.get("enabled") is False:
                     continue
-                mode = cfg.get("bpl_mode", "steady_on")
-                dev["onair85_mode"] = mode
-                dev["sign_active"] = True
-                mask = ONAIR85_MODES.get(mode, ONAIR85_MODES["steady_on"])["mask"]
-                pmap = dev.get("onair85_pin_map", {"in1": 1, "in2": 2, "in3": 3, "in4": 4})
-                for idx, k in enumerate(["in1", "in2", "in3", "in4"]):
-                    pin = int(pmap.get(k, idx + 1))
+                nid = n["id"]
+                active = bool(states.get(nid, False))
+                in_val = values.get(nid, "False")
+                prev = bool(self.endpoint_prev_trigger.get(nid, False))
+                rising = active and not prev
+                self.endpoint_prev_trigger[nid] = active
+
+                cfg = n.get("config", {})
+                target_id = cfg.get("device_id", "")
+
+                if target_id == "__memory_slot__":
+                    slot = next((m for m in self.state.get("memory_slots", []) if m["id"] == cfg.get("memory_slot_id")), None)
+                    if slot:
+                        act = cfg.get("mem_action", "trigger")
+                        if act == "set_value":
+                            slot["value"] = self._to_bool(in_val) if slot.get("type") == "latching" else in_val
+                        elif rising and (act == "trigger" or slot.get("type") == "latching"):
+                            slot["value"] = not bool(slot.get("value", False))
+                    continue
+
+                if target_id == "__timer__":
+                    tmr = next((t for t in self.state.get("timers", []) if t["id"] == cfg.get("timer_id")), None)
+                    if tmr and cfg.get("timer_action", "Enabled") == "Enabled":
+                        tmr["enabled"] = active
+                    continue
+
+                dev = next((d for d in devices if d["id"] == target_id), None)
+                if not dev:
+                    continue
+
+                action = cfg.get("action", "follow")
+                dtype = dev.get("device_type", "litt")
+
+                if dtype == "titus_bpl":
+                    if action == "swap":
+                        if rising:
+                            dev["_swap_bpl"] = not dev.get("_swap_bpl", False)
+                        if not dev.get("_swap_bpl", False):
+                            continue
+                    elif not active:
+                        continue
+                    mode = cfg.get("bpl_mode", "steady_on")
+                    dev["onair85_mode"] = mode
+                    dev["sign_active"] = True
+                    _, mask = ONAIR85_MODES.get(mode, ONAIR85_MODES["steady_on"])
+                    pin_map = dev.get("onair85_pin_map", {"in1": 1, "in2": 2, "in3": 3, "in4": 4})
+                    for idx, k in enumerate(("in1", "in2", "in3", "in4")):
+                        pin = int(pin_map.get(k, idx + 1))
+                        if 1 <= pin <= 5:
+                            desired_by_dev[dev["id"]][pin] = bool(mask[idx])
+
+                elif dtype == "axia_node":
+                    pin = int(cfg.get("gpo_pin", 1))
+                    skey = f"_swap_p{pin}"
+                    if action == "swap":
+                        if rising:
+                            dev[skey] = not dev.get(skey, False)
+                        if not dev.get(skey, False):
+                            continue
+                    elif not active:
+                        continue
                     if 1 <= pin <= 5:
-                        dev["pin_states"][str(pin)] = bool(mask[idx])
+                        desired_by_dev[dev["id"]][pin] = True
 
-            elif dev.get("device_type") == "axia_node":
-                pin = int(cfg.get("gpo_pin", 1))
-                skey = f"_swap_p{pin}"
-                if action == "swap":
-                    if rising_edge:
-                        dev[skey] = not dev.get(skey, False)
-                    if not dev.get(skey, False):
+                else:
+                    seg = cfg.get("segment", "red")
+                    skey = f"_swap_{seg}"
+                    if action == "swap":
+                        if rising:
+                            dev[skey] = not dev.get(skey, False)
+                        if not dev.get(skey, False):
+                            continue
+                    elif not active:
                         continue
-                elif not active:
-                    continue
-                if 1 <= pin <= 5:
-                    dev["pin_states"][str(pin)] = True
+                    dev["segment_states"][seg] = True
+                    pin_map = dev.get("segment_pin_map", {"red": 1, "yellow": 2, "green": 3, "blue": 4, "white": 5})
+                    pin = int(pin_map.get(seg, 1))
+                    if 1 <= pin <= 5:
+                        desired_by_dev[dev["id"]][pin] = True
 
-            else:
-                seg = cfg.get("segment", "red")
-                skey = f"_swap_{seg}"
-                if action == "swap":
-                    if rising_edge:
-                        dev[skey] = not dev.get(skey, False)
-                    if not dev.get(skey, False):
-                        continue
-                elif not active:
-                    continue
-                dev["segment_states"][seg] = True
-                pin = int(dev.get("segment_pin_map", {}).get(seg, 1))
-                if 1 <= pin <= 5:
-                    dev["pin_states"][str(pin)] = True
+        for dev in devices:
+            pins = desired_by_dev.get(dev["id"], {i: False for i in range(1, 6)})
+            dev["pin_states"] = {str(k): v for k, v in pins.items()}
+            await self.lwrp.set_gpo_pins(dev, pins)
 
-    await lwrp_manager.push_all_outputs()
-    await broadcast_full_state()
-
-
-async def broadcast_full_state() -> None:
-    await ws_manager.broadcast(
-        {
-            "type": "state",
-            "devices": store.devices,
-            "flows": store.flows,
-            "patch_views": store.patch_views,
-            "memory_slots": store.memory_slots,
-            "timers": store.timers,
-            "timer_cleanup_days": store.timer_cleanup_days,
-            "sched_resources": store.sched_resources,
-            "sched_templates": store.sched_templates,
-            "sched_calendars": store.sched_calendars,
-            "syslog": store.syslog,
-            "logs": store.logs[-100:],
+    def public_snapshot(self) -> Dict[str, Any]:
+        return {
+            "devices": self.state.get("devices", []),
+            "patch_views": self.state.get("patch_views", ["All Patches", "Studios", "On-Air Tallies"]),
+            "flows": self.state.get("flows", []),
+            "memory_slots": self.state.get("memory_slots", []),
+            "timers": self.state.get("timers", []),
+            "sched_resources": self.state.get("sched_resources", []),
+            "sched_templates": self.state.get("sched_templates", []),
+            "sched_calendars": self.state.get("sched_calendars", []),
+            "syslog": self.state.get("syslog", {"enabled": False, "host": "", "port": 514}),
+            "logs": self.logger.entries[-150:],
+            "sim_inputs": self.sim_inputs,
         }
-    )
+
+    async def broadcast_state(self) -> None:
+        if not self.ws_clients:
+            return
+        payload = json.dumps({"type": "state", "data": self.public_snapshot()})
+        dead = []
+        for ws in self.ws_clients:
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            if ws in self.ws_clients:
+                self.ws_clients.remove(ws)
 
 
-async def scheduler_background_loop() -> None:
-    while True:
-        try:
-            now = datetime.now()
-            dow = int(now.strftime("%w"))
-            hhmmss = now.strftime("%H:%M:%S")
-            changed = False
-
-            for tmr in store.timers:
-                if not tmr.get("enabled", True) or tmr.get("timer_type") == "interval":
-                    continue
-                next_elapsed = False
-                if tmr.get("timer_type") in ("day_of_week", "recurring_resource"):
-                    days = [int(d) for d in tmr.get("days", [])]
-                    st = str(tmr.get("start_time", "00:00:00"))
-                    et = str(tmr.get("end_time", "23:59:59"))
-                    next_elapsed = (dow in days) and (st <= hhmmss < et)
-                elif tmr.get("timer_type") in ("date_time", "resource_event"):
-                    st_str = str(tmr.get("start_dt", "")).strip()
-                    et_str = str(tmr.get("end_dt", "")).strip()
-                    if st_str and et_str:
-                        try:
-                            st_dt = datetime.fromisoformat(st_str)
-                            et_dt = datetime.fromisoformat(et_str)
-                            next_elapsed = st_dt <= now < et_dt
-                        except ValueError:
-                            next_elapsed = False
-
-                if bool(tmr.get("elapsed", False)) != next_elapsed:
-                    tmr["elapsed"] = next_elapsed
-                    tmr["elapsed_end"] = not next_elapsed
-                    if next_elapsed:
-                        tmr["last_raise"] = now.strftime("%Y-%m-%dT%H:%M:%S")
-                        if tmr.get("start_slot_id"):
-                            s_obj = next((m for m in store.memory_slots if m.get("id") == tmr["start_slot_id"]), None)
-                            if s_obj:
-                                apply_memory_slot_action(s_obj, "set_value", str(tmr.get("start_value", "")), True)
-                    else:
-                        if tmr.get("end_slot_id"):
-                            e_obj = next((m for m in store.memory_slots if m.get("id") == tmr["end_slot_id"]), None)
-                            if e_obj:
-                                apply_memory_slot_action(e_obj, "set_value", str(tmr.get("end_value", "")), True)
-                    changed = True
-                    store.add_log("TIMER", f"Schedule '{tmr['name']}' -> {'ACTIVE WINDOW' if next_elapsed else 'ENDED'}")
-
-            if store.timer_cleanup_days >= 0:
-                cutoff = now - timedelta(days=store.timer_cleanup_days)
-                before_len = len(store.timers)
-                kept = []
-                for tmr in store.timers:
-                    if tmr.get("timer_type") in ("date_time", "resource_event") and tmr.get("end_dt"):
-                        try:
-                            if datetime.fromisoformat(tmr["end_dt"]) < cutoff:
-                                continue
-                        except ValueError:
-                            pass
-                    kept.append(tmr)
-                if len(kept) != before_len:
-                    store.timers = kept
-                    store.save()
-                    changed = True
-
-            if changed:
-                await evaluate_all_flows()
-        except Exception as exc:
-            logger.debug("Scheduler tick error: %s", exc)
-        await asyncio.sleep(1.0)
+controller = PulseGridController()
+app = FastAPI(title="PULSEGRID Broadcast Telemetry & Patchbay Controller")
 
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    store.add_log("SYSTEM", "PULSEGRID Broadcast Telemetry & Patchbay Controller started")
-    lwrp_manager.sync_connections()
-    audio_monitor.sync_streams()
-    vx_monitor.sync_engines()
-    for tmr in store.timers:
-        if tmr.get("timer_type") == "interval" and tmr.get("enabled", True):
-            start_interval_timer(tmr)
-    asyncio.create_task(scheduler_background_loop())
-    await evaluate_all_flows()
+    await controller.start()
 
 
 # ---------------------------------------------------------------------------
-# REST API Endpoints
+# Pydantic Models
 # ---------------------------------------------------------------------------
-class DevicePayload(BaseModel):
+class DeviceIn(BaseModel):
     name: str
     device_type: str = "litt"
     host: str
@@ -1127,77 +804,67 @@ class DevicePayload(BaseModel):
     enable_audio: bool = False
     gpio_port: str = "1"
     active_low: bool = True
-    segment_pin_map: Dict[str, int] = {"red": 1, "yellow": 2, "green": 3, "blue": 4, "white": 5}
-    onair85_pin_map: Dict[str, int] = {"in1": 1, "in2": 2, "in3": 3, "in4": 4}
+    segment_pin_map: Dict[str, int] = Field(default_factory=lambda: {"red": 1, "yellow": 2, "green": 3, "blue": 4, "white": 5})
+    onair85_pin_map: Dict[str, int] = Field(default_factory=lambda: {"in1": 1, "in2": 2, "in3": 3, "in4": 4})
     standby_blue: bool = True
     lw_channel: str = ""
 
 
-class FlowPayload(BaseModel):
+class FlowIn(BaseModel):
     name: str
     view: str = "Studios"
     enabled: bool = True
-    nodes: List[Dict[str, Any]] = []
-    wires: List[Dict[str, Any]] = []
+    nodes: List[Dict[str, Any]] = Field(default_factory=list)
+    wires: List[Dict[str, Any]] = Field(default_factory=list)
 
 
-class MemorySlotPayload(BaseModel):
+class ViewIn(BaseModel):
+    name: str
+
+
+class MemorySlotIn(BaseModel):
     type: str = "latching"
     name: str
     value: Any = False
     startup_state: str = "LastKnown"
     startup_value: str = ""
-    parent_id: Optional[str] = None
-    sap_device_id: Optional[str] = None
-    sap_prop: str = "connected"
+    persistent: bool = True
     range: str = "1-10"
     loop_action: str = "Both"
     included_slots: str = ""
     pattern: str = "{0}"
     ts_format: str = "iso"
-    persistent: bool = True
 
 
-class TimerPayload(BaseModel):
+class TimerIn(BaseModel):
     name: str
-    description: str = ""
     timer_type: str = "day_of_week"
-    days: List[int] = [1, 2, 3, 4, 5]
+    days: List[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])
     start_time: str = "09:00:00"
     end_time: str = "12:00:00"
-    timezone: str = "America/New_York"
-    dst_mode: str = "clock"
     interval_ms: int = 5000
     autoreset: bool = False
     start_dt: str = ""
     end_dt: str = ""
-    start_slot_id: Optional[str] = None
-    start_value: str = ""
-    end_slot_id: Optional[str] = None
-    end_value: str = ""
-    color: str = "#0284c7"
-    resource_id: Optional[str] = None
-    template_id: Optional[str] = None
     enabled: bool = True
 
 
-class ResourcePayload(BaseModel):
-    name: str
-    description: str = ""
-    color: str = "#0284c7"
-    start_slot_id: str = ""
-    start_value: str = ""
-    end_slot_id: str = ""
-    end_value: str = ""
-
-
-class TemplatePayload(BaseModel):
+class ResourceIn(BaseModel):
     name: str
     description: str = ""
     color: str = "#16a34a"
+    start_slot_id: str = ""
+    start_value: str = ""
+    end_slot_id: str = ""
+    end_value: str = "Automation"
+
+
+class TemplateIn(BaseModel):
+    name: str
+    color: str = "#16a34a"
     color_by_resource: bool = True
     timer_type: str = "one_time"
-    days: List[int] = [1, 2, 3, 4, 5]
+    days: List[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])
     duration: str = "01:00:00"
     start_prop_by_res: bool = True
     start_slot_id: str = ""
@@ -1209,362 +876,277 @@ class TemplatePayload(BaseModel):
     end_value: str = ""
 
 
-class CalendarPayload(BaseModel):
-    name: str
-    description: str = ""
-    resource_ids: List[str] = []
-    template_ids: List[str] = []
-
-
-class SyslogPayload(BaseModel):
+class SyslogIn(BaseModel):
     enabled: bool = False
     host: str = ""
     port: int = 514
 
 
+# ---------------------------------------------------------------------------
+# REST & WebSocket Endpoints
+# ---------------------------------------------------------------------------
 @app.get("/api/state")
-async def api_get_state() -> Dict[str, Any]:
-    recompute_string_builder_slots()
-    return {
-        "devices": store.devices,
-        "flows": store.flows,
-        "patch_views": store.patch_views,
-        "memory_slots": store.memory_slots,
-        "timers": store.timers,
-        "timer_cleanup_days": store.timer_cleanup_days,
-        "sched_resources": store.sched_resources,
-        "sched_templates": store.sched_templates,
-        "sched_calendars": store.sched_calendars,
-        "syslog": store.syslog,
-        "logs": store.logs[-150:],
-    }
+async def get_state() -> JSONResponse:
+    return JSONResponse(controller.public_snapshot())
 
 
 @app.post("/api/devices")
-async def api_create_device(body: DevicePayload) -> Dict[str, Any]:
+async def add_device(payload: DeviceIn) -> JSONResponse:
     dev = {
         "id": f"dev-{uuid.uuid4().hex[:6]}",
-        **body.model_dump(),
         "connected": False,
         "segment_labels": {"red": "ON AIR", "yellow": "HOT MIC", "green": "PHONE", "blue": "CODEC", "white": "DOOR"},
-        "segment_states": {s: False for s in LITT_SEGMENTS},
-        "pin_states": {str(p): False for p in range(1, 6)},
-        "gpi_states": {str(p): False for p in range(1, 6)},
+        "segment_states": {"red": False, "yellow": False, "green": False, "blue": False, "white": False},
+        "pin_states": {"1": False, "2": False, "3": False, "4": False, "5": False},
+        "gpi_states": {"1": False, "2": False, "3": False, "4": False, "5": False},
         "onair85_mode": "off",
         "sign_active": False,
         "audio_db": -60.0,
+        **payload.dict(),
     }
-    store.devices.append(dev)
-    store.save()
-    store.add_log("DEVICE", f"Added device '{dev['name']}' ({dev['host']}:{dev['port']})")
-    lwrp_manager.sync_connections()
-    audio_monitor.sync_streams()
-    await evaluate_all_flows()
-    return dev
+    controller.state.setdefault("devices", []).append(dev)
+    save_state(controller.state)
+    controller.lwrp.sync_connections()
+    controller.audio.sync_streams()
+    controller.logger.log("DEVICE", f"Added device '{dev['name']}' ({dev['host']}:{dev['port']})", "INFO", controller.state.get("syslog"))
+    await controller.broadcast_state()
+    return JSONResponse(dev)
 
 
-@app.put("/api/devices/{device_id}")
-async def api_update_device(device_id: str, body: DevicePayload) -> Dict[str, Any]:
-    dev = next((d for d in store.devices if d["id"] == device_id), None)
+@app.put("/api/devices/{dev_id}")
+async def update_device(dev_id: str, payload: DeviceIn) -> JSONResponse:
+    devices = controller.state.get("devices", [])
+    dev = next((d for d in devices if d["id"] == dev_id), None)
     if not dev:
         raise HTTPException(status_code=404, detail="Device not found")
-    dev.update(body.model_dump())
-    store.save()
-    store.add_log("DEVICE", f"Updated device '{dev['name']}'")
-    lwrp_manager.sync_connections()
-    audio_monitor.sync_streams()
-    await evaluate_all_flows()
-    return dev
+    dev.update(payload.dict())
+    save_state(controller.state)
+    controller.lwrp.sync_connections()
+    controller.audio.sync_streams()
+    await controller.evaluate_and_apply()
+    await controller.broadcast_state()
+    return JSONResponse(dev)
 
 
-@app.delete("/api/devices/{device_id}")
-async def api_delete_device(device_id: str) -> Dict[str, Any]:
-    store.devices = [d for d in store.devices if d["id"] != device_id]
-    store.save()
-    store.add_log("DEVICE", f"Deleted device {device_id}", "WARN")
-    lwrp_manager.sync_connections()
-    audio_monitor.sync_streams()
-    await evaluate_all_flows()
-    return {"ok": True}
+@app.delete("/api/devices/{dev_id}")
+async def delete_device(dev_id: str) -> JSONResponse:
+    controller.state["devices"] = [d for d in controller.state.get("devices", []) if d["id"] != dev_id]
+    save_state(controller.state)
+    controller.lwrp.sync_connections()
+    controller.audio.sync_streams()
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/views")
+async def create_view(payload: ViewIn) -> JSONResponse:
+    name = payload.name.strip()
+    views = controller.state.setdefault("patch_views", ["All Patches", "Studios", "On-Air Tallies"])
+    if name and name not in views:
+        views.append(name)
+        save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse({"patch_views": views})
 
 
 @app.post("/api/flows")
-async def api_create_flow(body: FlowPayload) -> Dict[str, Any]:
-    flow = {"id": f"flow-{uuid.uuid4().hex[:6]}", **body.model_dump()}
-    store.flows.append(flow)
-    store.save()
-    store.add_log("PATCH", f"Created patch '{flow['name']}'")
-    lwrp_manager.sync_connections()
-    audio_monitor.sync_streams()
-    vx_monitor.sync_engines()
-    await evaluate_all_flows()
-    return flow
+async def add_flow(payload: FlowIn) -> JSONResponse:
+    flow = {"id": f"flow-{uuid.uuid4().hex[:6]}", **payload.dict()}
+    controller.state.setdefault("flows", []).append(flow)
+    save_state(controller.state)
+    controller.audio.sync_streams()
+    await controller.evaluate_and_apply()
+    await controller.broadcast_state()
+    return JSONResponse(flow)
 
 
 @app.put("/api/flows/{flow_id}")
-async def api_update_flow(flow_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    flow = next((f for f in store.flows if f["id"] == flow_id), None)
+async def update_flow(flow_id: str, payload: FlowIn) -> JSONResponse:
+    flow = next((f for f in controller.state.get("flows", []) if f["id"] == flow_id), None)
     if not flow:
         raise HTTPException(status_code=404, detail="Patch not found")
-    flow.update(body)
-    store.save()
-    store.add_log("PATCH", f"Updated patch '{flow['name']}'")
-    lwrp_manager.sync_connections()
-    audio_monitor.sync_streams()
-    vx_monitor.sync_engines()
-    await evaluate_all_flows()
-    return flow
+    flow.update(payload.dict())
+    save_state(controller.state)
+    controller.audio.sync_streams()
+    await controller.evaluate_and_apply()
+    await controller.broadcast_state()
+    return JSONResponse(flow)
 
 
 @app.delete("/api/flows/{flow_id}")
-async def api_delete_flow(flow_id: str) -> Dict[str, Any]:
-    store.flows = [f for f in store.flows if f["id"] != flow_id]
-    store.save()
-    store.add_log("PATCH", f"Deleted patch {flow_id}", "WARN")
-    lwrp_manager.sync_connections()
-    audio_monitor.sync_streams()
-    vx_monitor.sync_engines()
-    await evaluate_all_flows()
-    return {"ok": True}
-
-
-@app.post("/api/patch-views")
-async def api_add_patch_view(body: Dict[str, str]) -> Dict[str, Any]:
-    name = str(body.get("name", "")).strip()
-    if name and name not in store.patch_views:
-        store.patch_views.append(name)
-        store.save()
-    await broadcast_full_state()
-    return {"patch_views": store.patch_views}
-
-
-@app.post("/api/memory-slots")
-async def api_create_memory_slot(body: MemorySlotPayload) -> Dict[str, Any]:
-    slot = {"id": f"mem-{uuid.uuid4().hex[:6]}", **body.model_dump()}
-    store.memory_slots.append(slot)
-    recompute_string_builder_slots()
-    store.save()
-    store.add_log("MEMORY", f"Created {slot['type']} slot '{slot['name']}'")
-    await evaluate_all_flows()
-    return slot
-
-
-@app.post("/api/memory-slots/{slot_id}/action")
-async def api_trigger_memory_slot(slot_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    slot = next((m for m in store.memory_slots if m["id"] == slot_id), None)
-    if not slot:
-        raise HTTPException(status_code=404, detail="Memory slot not found")
-    apply_memory_slot_action(slot, body.get("action", "trigger"), str(body.get("value", "")), True)
-    store.save()
-    await evaluate_all_flows()
-    return slot
-
-
-@app.delete("/api/memory-slots/{slot_id}")
-async def api_delete_memory_slot(slot_id: str) -> Dict[str, Any]:
-    store.memory_slots = [m for m in store.memory_slots if m["id"] != slot_id and m.get("parent_id") != slot_id]
-    recompute_string_builder_slots()
-    store.save()
-    await broadcast_full_state()
-    return {"ok": True}
-
-
-@app.post("/api/timers/cleanup")
-async def api_set_timer_cleanup(body: Dict[str, Any]) -> Dict[str, Any]:
-    store.timer_cleanup_days = int(body.get("days", -1))
-    store.save()
-    await broadcast_full_state()
-    return {"timer_cleanup_days": store.timer_cleanup_days}
-
-
-@app.post("/api/timers")
-async def api_create_timer(body: TimerPayload) -> Dict[str, Any]:
-    tmr = {"id": f"tmr-{uuid.uuid4().hex[:6]}", **body.model_dump(), "elapsed": False, "elapsed_end": False}
-    store.timers.append(tmr)
-    if tmr["timer_type"] == "interval" and tmr["enabled"]:
-        start_interval_timer(tmr)
-    store.save()
-    store.add_log("TIMER", f"Created {tmr['timer_type']} timer '{tmr['name']}'")
-    await evaluate_all_flows()
-    return tmr
-
-
-@app.put("/api/timers/{timer_id}")
-async def api_update_timer(timer_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    tmr = next((t for t in store.timers if t["id"] == timer_id), None)
-    if not tmr:
-        raise HTTPException(status_code=404, detail="Timer not found")
-    if "enabled" in body:
-        apply_timer_action(tmr, "Enabled", bool(body["enabled"]), True)
-    tmr.update(body)
-    store.save()
-    await evaluate_all_flows()
-    return tmr
-
-
-@app.delete("/api/timers/{timer_id}")
-async def api_delete_timer(timer_id: str) -> Dict[str, Any]:
-    if timer_id in interval_timer_tasks:
-        interval_timer_tasks[timer_id].cancel()
-    store.timers = [t for t in store.timers if t["id"] != timer_id]
-    store.save()
-    await broadcast_full_state()
-    return {"ok": True}
-
-
-# Scheduling Resources, Templates, and Calendars Endpoints
-@app.post("/api/sched/resources")
-async def api_create_resource(body: ResourcePayload) -> Dict[str, Any]:
-    res_obj = {"id": f"res-{uuid.uuid4().hex[:6]}", **body.model_dump()}
-    store.sched_resources.append(res_obj)
-    store.save()
-    await broadcast_full_state()
-    return res_obj
-
-
-@app.delete("/api/sched/resources/{res_id}")
-async def api_delete_resource(res_id: str) -> Dict[str, Any]:
-    store.sched_resources = [r for r in store.sched_resources if r["id"] != res_id]
-    store.save()
-    await broadcast_full_state()
-    return {"ok": True}
-
-
-@app.post("/api/sched/templates")
-async def api_create_template(body: TemplatePayload) -> Dict[str, Any]:
-    tpl_obj = {"id": f"tpl-{uuid.uuid4().hex[:6]}", **body.model_dump()}
-    store.sched_templates.append(tpl_obj)
-    store.save()
-    await broadcast_full_state()
-    return tpl_obj
-
-
-@app.put("/api/sched/templates/{tpl_id}")
-async def api_update_template(tpl_id: str, body: TemplatePayload) -> Dict[str, Any]:
-    tpl_obj = next((t for t in store.sched_templates if t["id"] == tpl_id), None)
-    if not tpl_obj:
-        raise HTTPException(status_code=404, detail="Template not found")
-    tpl_obj.update(body.model_dump())
-    store.save()
-    await broadcast_full_state()
-    return tpl_obj
-
-
-@app.delete("/api/sched/templates/{tpl_id}")
-async def api_delete_template(tpl_id: str) -> Dict[str, Any]:
-    store.sched_templates = [t for t in store.sched_templates if t["id"] != tpl_id]
-    store.save()
-    await broadcast_full_state()
-    return {"ok": True}
-
-
-@app.post("/api/sched/calendars")
-async def api_create_calendar(body: CalendarPayload) -> Dict[str, Any]:
-    cal_obj = {"id": f"cal-{uuid.uuid4().hex[:6]}", **body.model_dump()}
-    store.sched_calendars.append(cal_obj)
-    store.save()
-    await broadcast_full_state()
-    return cal_obj
-
-
-@app.delete("/api/sched/calendars/{cal_id}")
-async def api_delete_calendar(cal_id: str) -> Dict[str, Any]:
-    store.sched_calendars = [c for c in store.sched_calendars if c["id"] != cal_id]
-    store.save()
-    await broadcast_full_state()
-    return {"ok": True}
+async def delete_flow(flow_id: str) -> JSONResponse:
+    controller.state["flows"] = [f for f in controller.state.get("flows", []) if f["id"] != flow_id]
+    save_state(controller.state)
+    await controller.evaluate_and_apply()
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
 
 
 @app.post("/api/sim-input/{node_id}")
-async def api_toggle_sim_input(node_id: str) -> Dict[str, Any]:
-    sim_inputs[node_id] = not sim_inputs.get(node_id, False)
-    store.add_log("PATCH", f"Simulated Start Point '{node_id}' -> {'ACTIVE' if sim_inputs[node_id] else 'IDLE'}")
-    await evaluate_all_flows()
-    return {"node_id": node_id, "active": sim_inputs[node_id]}
+async def toggle_sim_input(node_id: str) -> JSONResponse:
+    cur = bool(controller.sim_inputs.get(node_id, False))
+    controller.sim_inputs[node_id] = not cur
+    await controller.evaluate_and_apply()
+    await controller.broadcast_state()
+    return JSONResponse({"node_id": node_id, "active": controller.sim_inputs[node_id]})
 
 
-@app.post("/api/sim-preview")
-async def api_sim_preview_patch(body: Dict[str, Any]) -> Dict[str, Any]:
-    # Evaluates an unsaved draft patch in real time when clicking TEST inside the editor
-    temp_flow = {
-        "id": "__preview__",
-        "name": body.get("name", "Preview"),
-        "enabled": True,
-        "nodes": body.get("nodes", []),
-        "wires": body.get("wires", []),
-    }
-    existing_idx = next((i for i, f in enumerate(store.flows) if f.get("id") == "__preview__"), None)
-    if existing_idx is not None:
-        store.flows[existing_idx] = temp_flow
-    else:
-        store.flows.append(temp_flow)
-    await evaluate_all_flows()
-    return {"ok": True}
+@app.post("/api/memory-slots")
+async def create_memory_slot(payload: MemorySlotIn) -> JSONResponse:
+    slot = {"id": f"mem-{uuid.uuid4().hex[:6]}", **payload.dict()}
+    controller.state.setdefault("memory_slots", []).append(slot)
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse(slot)
 
 
-@app.get("/api/logs/export", response_class=PlainTextResponse)
-async def api_export_logs() -> str:
-    return "\n".join(f"{e['ts']} [{e['level']}] [{e['category']}] {e['message']}" for e in store.logs) + "\n"
+@app.post("/api/memory-slots/{slot_id}/toggle")
+async def toggle_memory_slot(slot_id: str) -> JSONResponse:
+    slot = next((m for m in controller.state.get("memory_slots", []) if m["id"] == slot_id), None)
+    if slot:
+        slot["value"] = not bool(slot.get("value", False))
+        save_state(controller.state)
+        await controller.evaluate_and_apply()
+        await controller.broadcast_state()
+    return JSONResponse({"ok": True})
 
 
-@app.delete("/api/logs")
-async def api_clear_logs() -> Dict[str, Any]:
-    store.logs = []
-    store.add_log("SYSTEM", "Event log buffer cleared")
-    await broadcast_full_state()
-    return {"ok": True}
+@app.delete("/api/memory-slots/{slot_id}")
+async def delete_memory_slot(slot_id: str) -> JSONResponse:
+    controller.state["memory_slots"] = [m for m in controller.state.get("memory_slots", []) if m["id"] != slot_id]
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/timers")
+async def create_timer(payload: TimerIn) -> JSONResponse:
+    tmr = {"id": f"tmr-{uuid.uuid4().hex[:6]}", "elapsed": False, "elapsed_end": False, **payload.dict()}
+    controller.state.setdefault("timers", []).append(tmr)
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse(tmr)
+
+
+@app.delete("/api/timers/{timer_id}")
+async def delete_timer(timer_id: str) -> JSONResponse:
+    controller.state["timers"] = [t for t in controller.state.get("timers", []) if t["id"] != timer_id]
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/sched/resources")
+async def create_sched_resource(payload: ResourceIn) -> JSONResponse:
+    res = {"id": f"res-{uuid.uuid4().hex[:6]}", **payload.dict()}
+    controller.state.setdefault("sched_resources", []).append(res)
+    cals = controller.state.get("sched_calendars", [])
+    if cals:
+        cals[0].setdefault("resource_ids", []).append(res["id"])
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse(res)
+
+
+@app.delete("/api/sched/resources/{res_id}")
+async def delete_sched_resource(res_id: str) -> JSONResponse:
+    controller.state["sched_resources"] = [r for r in controller.state.get("sched_resources", []) if r["id"] != res_id]
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/sched/templates")
+async def create_sched_template(payload: TemplateIn) -> JSONResponse:
+    tpl = {"id": f"tpl-{uuid.uuid4().hex[:6]}", **payload.dict()}
+    controller.state.setdefault("sched_templates", []).append(tpl)
+    cals = controller.state.get("sched_calendars", [])
+    if cals:
+        cals[0].setdefault("template_ids", []).append(tpl["id"])
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse(tpl)
+
+
+@app.put("/api/sched/templates/{tpl_id}")
+async def update_sched_template(tpl_id: str, payload: TemplateIn) -> JSONResponse:
+    tpl = next((t for t in controller.state.get("sched_templates", []) if t["id"] == tpl_id), None)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template not found")
+    tpl.update(payload.dict())
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse(tpl)
+
+
+@app.delete("/api/sched/templates/{tpl_id}")
+async def delete_sched_template(tpl_id: str) -> JSONResponse:
+    controller.state["sched_templates"] = [t for t in controller.state.get("sched_templates", []) if t["id"] != tpl_id]
+    save_state(controller.state)
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/syslog")
+async def save_syslog(payload: SyslogIn) -> JSONResponse:
+    controller.state["syslog"] = payload.dict()
+    save_state(controller.state)
+    controller.logger.log("SYSLOG", f"Syslog config updated (enabled={payload.enabled})", "INFO", controller.state.get("syslog"))
+    await controller.broadcast_state()
+    return JSONResponse(controller.state["syslog"])
+
+
+@app.post("/api/syslog/test")
+async def test_syslog() -> JSONResponse:
+    cfg = controller.state.get("syslog", {})
+    controller.logger.log("SYSLOG", "Test syslog packet dispatched from PULSEGRID", "INFO", cfg)
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/logs/clear")
+async def clear_logs() -> JSONResponse:
+    controller.logger.entries.clear()
+    controller.logger.log("SYSTEM", "Log buffer cleared", "INFO")
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
-    await ws_manager.connect(ws)
+    await ws.accept()
+    controller.ws_clients.append(ws)
     try:
-        await ws.send_text(
-            json.dumps(
-                {
-                    "type": "state",
-                    "devices": store.devices,
-                    "flows": store.flows,
-                    "patch_views": store.patch_views,
-                    "memory_slots": store.memory_slots,
-                    "timers": store.timers,
-                    "timer_cleanup_days": store.timer_cleanup_days,
-                    "sched_resources": store.sched_resources,
-                    "sched_templates": store.sched_templates,
-                    "sched_calendars": store.sched_calendars,
-                    "syslog": store.syslog,
-                    "logs": store.logs[-100:],
-                }
-            )
-        )
+        await ws.send_text(json.dumps({"type": "state", "data": controller.public_snapshot()}))
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
-        ws_manager.disconnect(ws)
+        pass
+    finally:
+        if ws in controller.ws_clients:
+            controller.ws_clients.remove(ws)
 
 
 # ---------------------------------------------------------------------------
-# Embedded Web UI (PULSEGRID Signal Monitor, Patchbay, Scheduling, Devices & Logs)
+# Single-Page Web UI (Embedded HTML/CSS/JS)
 # ---------------------------------------------------------------------------
-HTML_UI = r"""<!DOCTYPE html>
+INDEX_HTML = """<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PULSEGRID — Broadcast Telemetry, Patchbay &amp; Scheduling Controller</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2309090b' stroke='%2327272a' stroke-width='1.5'/%3E%3Cg fill='%23a1a1aa'%3E%3Ccircle cx='13' cy='4.5' r='1.1'/%3E%3Ccircle cx='16' cy='4.5' r='1.1'/%3E%3Ccircle cx='19' cy='4.5' r='1.1'/%3E%3C/g%3E%3Cg fill='%23ef4444'%3E%3Ccircle cx='13' cy='8' r='1.2'/%3E%3Ccircle cx='16' cy='8' r='1.2'/%3E%3Ccircle cx='19' cy='8' r='1.2'/%3E%3C/g%3E%3Cg fill='%23eab308'%3E%3Ccircle cx='13' cy='11.5' r='1.2'/%3E%3Ccircle cx='16' cy='11.5' r='1.2'/%3E%3Ccircle cx='19' cy='11.5' r='1.2'/%3E%3C/g%3E%3Cg fill='%2322c55e'%3E%3Ccircle cx='13' cy='15' r='1.2'/%3E%3Ccircle cx='16' cy='15' r='1.2'/%3E%3Ccircle cx='19' cy='15' r='1.2'/%3E%3C/g%3E%3Cg fill='%233b82f6'%3E%3Ccircle cx='13' cy='18.5' r='1.2'/%3E%3Ccircle cx='16' cy='18.5' r='1.2'/%3E%3Ccircle cx='19' cy='18.5' r='1.2'/%3E%3C/g%3E%3Cg fill='%2371717a'%3E%3Ccircle cx='13' cy='22.5' r='1.1'/%3E%3Ccircle cx='16' cy='22.5' r='1.1'/%3E%3Ccircle cx='19' cy='22.5' r='1.1'/%3E%3Ccircle cx='13' cy='25.5' r='1.1'/%3E%3Ccircle cx='16' cy='25.5' r='1.1'/%3E%3Ccircle cx='19' cy='25.5' r='1.1'/%3E%3Ccircle cx='11' cy='28.2' r='1.1'/%3E%3Ccircle cx='14.3' cy='28.2' r='1.1'/%3E%3Ccircle cx='17.7' cy='28.2' r='1.1'/%3E%3Ccircle cx='21' cy='28.2' r='1.1'/%3E%3C/g%3E%3C/svg%3E" />
+  <title>PULSEGRID — Broadcast Telemetry, Patchbay &amp; Studio Signal Matrix</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2309090b' stroke='%2327272a' stroke-width='1.5'/%3E%3Cg fill='%23a1a1aa'%3E%3Ccircle cx='12.5' cy='4' r='1.1'/%3E%3Ccircle cx='16' cy='4' r='1.1'/%3E%3Ccircle cx='19.5' cy='4' r='1.1'/%3E%3C/g%3E%3Cg fill='%23ef4444'%3E%3Ccircle cx='12.5' cy='7.5' r='1.25'/%3E%3Ccircle cx='16' cy='7.5' r='1.25'/%3E%3Ccircle cx='19.5' cy='7.5' r='1.25'/%3E%3C/g%3E%3Cg fill='%23eab308'%3E%3Ccircle cx='12.5' cy='11' r='1.25'/%3E%3Ccircle cx='16' cy='11' r='1.25'/%3E%3Ccircle cx='19.5' cy='11' r='1.25'/%3E%3C/g%3E%3Cg fill='%2322c55e'%3E%3Ccircle cx='12.5' cy='14.5' r='1.25'/%3E%3Ccircle cx='16' cy='14.5' r='1.25'/%3E%3Ccircle cx='19.5' cy='14.5' r='1.25'/%3E%3C/g%3E%3Cg fill='%233b82f6'%3E%3Ccircle cx='12.5' cy='18' r='1.25'/%3E%3Ccircle cx='16' cy='18' r='1.25'/%3E%3Ccircle cx='19.5' cy='18' r='1.25'/%3E%3C/g%3E%3Cg fill='%2371717a'%3E%3Ccircle cx='12.5' cy='22' r='1.1'/%3E%3Ccircle cx='16' cy='22' r='1.1'/%3E%3Ccircle cx='19.5' cy='22' r='1.1'/%3E%3Ccircle cx='12.5' cy='25' r='1.1'/%3E%3Ccircle cx='16' cy='25' r='1.1'/%3E%3Ccircle cx='19.5' cy='25' r='1.1'/%3E%3Ccircle cx='10.5' cy='28' r='1.1'/%3E%3Ccircle cx='14.2' cy='28' r='1.1'/%3E%3Ccircle cx='17.8' cy='28' r='1.1'/%3E%3Ccircle cx='21.5' cy='28' r='1.1'/%3E%3C/g%3E%3C/svg%3E" />
   <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&display=swap" rel="stylesheet" />
   <style>
     body { font-family: 'Inter', sans-serif; background-color: #09090b; color: #f4f4f5; }
     .font-mono-tech { font-family: 'JetBrains Mono', monospace; }
     .litt-cylinder-body { position: relative; overflow: hidden; background: linear-gradient(90deg, rgba(0,0,0,0.34) 0%, rgba(255,255,255,0.14) 26%, rgba(255,255,255,0.03) 55%, rgba(0,0,0,0.42) 100%); }
-    .litt-metal-cap { background: linear-gradient(90deg, #9fa6b0 0%, #c6ccd4 26%, #d5dbe2 48%, #a6adb7 78%, #858d97 100%); box-shadow: inset 0 1px 0 rgba(255,255,255,0.4), inset 0 -1px 2px rgba(0,0,0,0.28); }
-    .litt-metal-ring { background: linear-gradient(90deg, #8e96a0 0%, #bcc3cc 28%, #ced4dc 50%, #969ea8 80%, #78808a 100%); border-top: 1px solid rgba(255,255,255,0.28); border-bottom: 1px solid rgba(0,0,0,0.38); }
-    .litt-base-housing { background: linear-gradient(90deg, #98a0aa 0%, #c1c8d0 24%, #d1d7de 46%, #9da5af 76%, #7d858f 100%); box-shadow: inset 0 2px 3px rgba(255,255,255,0.35), inset 0 -4px 8px rgba(0,0,0,0.32); }
-    .litt-groove-slot { background: linear-gradient(90deg, #27272a 0%, #52525b 45%, #18181b 100%); box-shadow: inset 0 2px 4px rgba(0,0,0,0.85); }
+    .litt-metal-cap { background: linear-gradient(90deg, #9fa6b0 0%, #c6ccd4 26%, #d5dbe2 48%, #a6adb7 78%, #858d97 100%); }
+    .litt-metal-ring { background: linear-gradient(90deg, #8e96a0 0%, #bcc3cc 28%, #ced4dc 50%, #969ea8 80%, #78808a 100%); }
+    .litt-base-housing { background: linear-gradient(90deg, #98a0aa 0%, #c1c8d0 24%, #d1d7de 46%, #9da5af 76%, #7d858f 100%); }
+    .litt-groove-slot { background: linear-gradient(90deg, #27272a 0%, #52525b 45%, #18181b 100%); }
     .seg-off-red { background-color: #361316; color: #fca5a5; }
     .seg-off-yellow { background-color: #35290e; color: #fde047; }
     .seg-off-green { background-color: #0e301d; color: #86efac; }
@@ -1575,20 +1157,21 @@ HTML_UI = r"""<!DOCTYPE html>
     .seg-on-green { background-color: #22c55e; box-shadow: 0 0 22px rgba(34,197,94,0.75); color: #ffffff; }
     .seg-on-blue { background-color: #3b82f6; box-shadow: 0 0 22px rgba(59,130,246,0.75); color: #ffffff; }
     .seg-on-white { background-color: #f8fafc; box-shadow: 0 0 24px rgba(248,250,252,0.85); color: #09090b; }
-    .bpl-acrylic-blade { position: relative; border-radius: 3px; backdrop-filter: blur(2px); transition: all 0.14s ease; }
-    .bpl-standby-blue { background: linear-gradient(135deg, rgba(29, 78, 216, 0.30) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.32) 100%); border: 1.5px solid #3b82f6; box-shadow: 0 0 22px rgba(37, 99, 235, 0.65), inset 0 0 10px rgba(96, 165, 250, 0.45); }
-    .bpl-onair-red { background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%); border: 1.5px solid #ef4444; box-shadow: 0 0 22px rgba(239, 68, 68, 0.75), inset 0 0 10px rgba(248, 113, 113, 0.50); }
-    .bpl-dark-off { background: linear-gradient(135deg, rgba(39, 39, 42, 0.35) 0%, rgba(9, 9, 11, 0.85) 100%); border: 1.5px solid #3f3f46; box-shadow: inset 0 0 8px rgba(0, 0, 0, 0.7); }
+    .bpl-acrylic-blade { position: relative; border-radius: 3px; transition: all 0.14s ease; }
+    .bpl-standby-blue { background: linear-gradient(135deg, rgba(29, 78, 216, 0.30) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.32) 100%); border: 1.5px solid #3b82f6; box-shadow: 0 0 22px rgba(37, 99, 235, 0.65); }
+    .bpl-onair-red { background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%); border: 1.5px solid #ef4444; box-shadow: 0 0 22px rgba(239, 68, 68, 0.75); }
+    .bpl-dark-off { background: linear-gradient(135deg, rgba(39, 39, 42, 0.35) 0%, rgba(9, 9, 11, 0.85) 100%); border: 1.5px solid #3f3f46; }
     .flow-grid-bg { background-color: #09090b; background-image: radial-gradient(rgba(161, 161, 170, 0.14) 1.25px, transparent 1.25px); background-size: 20px 20px; }
     .flow-node { position: absolute; width: 200px; border-radius: 6px; background: #141417; border: 1px solid #3f3f46; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65); cursor: grab; z-index: 10; }
     .flow-node.node-active { border-color: #10b981; box-shadow: 0 0 16px rgba(16, 185, 129, 0.45); }
     .flow-node.node-bypassed { opacity: 0.48; border-style: dashed; border-color: #52525b; }
-    .flow-port { width: 14px; height: 14px; border-radius: 9999px; background: #27272a; border: 2px solid #a1a1aa; cursor: crosshair; transition: transform 0.1s ease, background-color 0.1s ease; }
+    .flow-port { width: 14px; height: 14px; border-radius: 9999px; background: #27272a; border: 2px solid #a1a1aa; cursor: crosshair; }
     .flow-port:hover { transform: scale(1.3); background: #10b981; border-color: #ffffff; }
   </style>
 </head>
 <body class="min-h-screen flex flex-col">
 
+  <!-- TOP NAVIGATION BAR -->
   <header class="border-b border-zinc-800 bg-zinc-950/90 backdrop-blur sticky top-0 z-30">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
       <div class="flex items-center gap-3">
@@ -1617,10 +1200,10 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <nav class="flex items-center gap-1.5 bg-zinc-900 p-1 rounded-lg border border-zinc-800">
-        <button id="tab-monitor" onclick="switchTab('monitor')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold bg-zinc-800 text-emerald-400 border border-zinc-700 transition">SIGNAL MONITOR</button>
-        <button id="tab-flows" onclick="switchTab('flows')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100 transition">PATCHBAY</button>
-        <button id="tab-devices" onclick="switchTab('devices')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100 transition">DEVICES</button>
-        <button id="tab-logs" onclick="switchTab('logs')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100 transition">LOGS</button>
+        <button id="tab-monitor" onclick="switchTab('monitor')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold bg-zinc-800 text-emerald-400 border border-zinc-700">SIGNAL MONITOR</button>
+        <button id="tab-flows" onclick="switchTab('flows')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100">PATCHBAY</button>
+        <button id="tab-devices" onclick="switchTab('devices')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100">DEVICES</button>
+        <button id="tab-logs" onclick="switchTab('logs')" class="px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100">LOGS</button>
       </nav>
     </div>
   </header>
@@ -1752,7 +1335,7 @@ HTML_UI = r"""<!DOCTYPE html>
             <p class="text-xs text-zinc-400 mt-0.5">Real-time LWRP, Patchbay, and hardware state audit trail with plaintext export and UDP Syslog streaming.</p>
           </div>
           <div class="flex items-center gap-2 shrink-0">
-            <a href="/api/logs/export" download class="px-3.5 py-2 rounded-lg bg-sky-950/80 hover:bg-sky-900 border border-sky-700 text-sky-300 font-mono-tech font-bold text-xs uppercase">EXPORT .TXT LOG</a>
+            <button onclick="exportPlaintextLogs()" class="px-3.5 py-2 rounded-lg bg-sky-950/80 hover:bg-sky-900 border border-sky-700 text-sky-300 font-mono-tech font-bold text-xs uppercase">EXPORT .TXT LOG</button>
             <button onclick="clearEventLogs()" class="px-3.5 py-2 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800 text-red-300 font-mono-tech font-bold text-xs uppercase">CLEAR LOGS</button>
           </div>
         </div>
@@ -1837,7 +1420,7 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
         <div id="audio-settings-section" class="hidden bg-zinc-950/80 border border-zinc-800 p-3 rounded">
           <label class="block text-[10px] font-bold text-sky-300 uppercase mb-1">LIVEWIRE AUDIO STREAM CHANNEL / MULTICAST IP</label>
-          <input id="dev-lw-channel" type="text" placeholder="e.g., 1001 or 239.192.3.233" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" />
+          <input id="dev-lw-channel" type="text" placeholder="e.g., 18114 or 239.192.70.194" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" />
         </div>
         <div class="flex justify-end gap-2 pt-3 border-t border-zinc-800">
           <button type="button" onclick="closeDeviceModal()" class="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold">CANCEL</button>
@@ -1972,7 +1555,7 @@ HTML_UI = r"""<!DOCTYPE html>
           </div>
           <div id="nm-out-memory-wrap" class="hidden grid grid-cols-2 gap-2">
             <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TARGET MEMORY SLOT</label><select id="nm-out-mem-slot" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-amber-300 font-bold"></select></div>
-            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">ACTION / PROPERTY</label><select id="nm-out-mem-action" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-bold"><option value="trigger">Trigger (Latching)</option><option value="set_value">SlotValue (Write)</option><option value="increment">Increment (+N)</option><option value="decrement">Decrement (-N)</option><option value="multiply">Multiply (*N)</option><option value="divide">Divide (/N)</option><option value="divide_round">DivideRound</option><option value="round">Round</option><option value="floor">Floor</option><option value="ceiling">Ceiling</option><option value="set_timestamp">SetTimeStamp</option><option value="set_timestamp_plus">SetTimeStampPlus (+ms)</option><option value="convert_timestamp">ConvertTimeStamp</option></select></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">ACTION / PROPERTY</label><select id="nm-out-mem-action" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 font-bold"><option value="trigger">Trigger (Latching)</option><option value="set_value">SlotValue (Write)</option><option value="increment">Increment (+N)</option><option value="decrement">Decrement (-N)</option></select></div>
           </div>
           <div id="nm-out-timer-wrap" class="hidden grid grid-cols-2 gap-2">
             <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TARGET TIMER</label><select id="nm-out-timer-id" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-cyan-300 font-bold"></select></div>
@@ -2007,10 +1590,6 @@ HTML_UI = r"""<!DOCTYPE html>
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">STARTUP STATE</label><select id="new-mem-startup-state" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100"><option value="LastKnown">LastKnown</option><option value="StaticValue">StaticValue</option><option value="Blank">Blank</option></select></div>
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">STARTUP VALUE (IF STATIC)</label><input id="new-mem-startup-val" type="text" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100" /></div>
         </div>
-        <div id="mem-sap-fields" class="hidden grid grid-cols-2 gap-2">
-          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">SOURCE DEVICE</label><select id="new-mem-sap-dev" class="w-full bg-black border border-zinc-700 px-2 py-1 text-sky-300"></select></div>
-          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PROPERTY</label><select id="new-mem-sap-prop" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100"><option value="connected">Online / Connected</option><option value="onair85_mode">On-Air Light Mode</option><option value="audio_db">Livewire Audio dBFS</option></select></div>
-        </div>
         <div id="mem-numeric-fields" class="hidden grid grid-cols-2 gap-2">
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">RANGE (MIN-MAX)</label><input id="new-mem-range" type="text" value="1-10" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100" /></div>
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">LOOP ACTION</label><select id="new-mem-loop" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100"><option value="Both">Both</option><option value="Forward">Forward</option><option value="Backward">Backward</option><option value="None">None</option></select></div>
@@ -2018,9 +1597,6 @@ HTML_UI = r"""<!DOCTYPE html>
         <div id="mem-builder-fields" class="hidden grid grid-cols-2 gap-2">
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">INCLUDED SLOTS</label><input id="new-mem-included" type="text" placeholder="SlotA, SlotB" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100" /></div>
           <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PATTERN ({0}, {1})</label><input id="new-mem-pattern" type="text" placeholder="{0} - {1}" class="w-full bg-black border border-zinc-700 px-2.5 py-1 text-zinc-100" /></div>
-        </div>
-        <div id="mem-timestamp-fields" class="hidden">
-          <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">FORMAT</label><select id="new-mem-ts-format" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100"><option value="iso">ISO-8601</option><option value="time">Clock Time (HH:mm:ss)</option></select>
         </div>
         <div class="flex items-center justify-between pt-1">
           <label class="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer"><input id="new-mem-persistent" type="checkbox" checked class="accent-amber-500 w-4 h-4" /> Persistent</label>
@@ -2032,7 +1608,7 @@ HTML_UI = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TIMERS & SCHEDULING MODAL (TIMERS | RESOURCES | TEMPLATES | CALENDARS) -->
+  <!-- TIMERS & SCHEDULING MODAL -->
   <div id="timers-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-5xl w-full p-5 shadow-2xl space-y-4 font-mono-tech text-xs max-h-[92vh] overflow-y-auto">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
@@ -2120,10 +1696,10 @@ HTML_UI = r"""<!DOCTYPE html>
             <div class="flex items-end gap-2"><input id="tpl-color" type="color" value="#16a34a" class="h-8 w-12 bg-black border border-zinc-700" /><label class="flex items-center gap-1 text-[10px] text-zinc-300 pb-1.5" title="Inherit block color from whichever Resource column this template is dropped onto"><input id="tpl-color-by-res" type="checkbox" checked class="accent-cyan-500" /> By Resource</label></div>
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="When checked, inherits Start Property from the target Resource"><span>START PROP</span><span><input id="tpl-sp-res" type="checkbox" checked /> By Res</span></label><select id="tpl-start-slot" class="w-full bg-black border border-zinc-700 px-2 py-1 text-amber-300"></select></div>
+            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="Inherit Start Property from the target Resource"><span>START PROP</span><span><input id="tpl-sp-res" type="checkbox" checked /> By Res</span></label><select id="tpl-start-slot" class="w-full bg-black border border-zinc-700 px-2 py-1 text-amber-300"></select></div>
             <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="Value written to Start Property when the event starts"><span>START VAL</span><span><input id="tpl-sv-res" type="checkbox" /> By Res</span></label><input id="tpl-start-val" type="text" value="Studio 1" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100" /></div>
-            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="When checked, inherits End Property from the target Resource"><span>END PROP</span><span><input id="tpl-ep-res" type="checkbox" checked /> By Res</span></label><select id="tpl-end-slot" class="w-full bg-black border border-zinc-700 px-2 py-1 text-amber-300"></select></div>
-            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="Value written to End Property when the event ends (e.g. Automation or Off)"><span>END VAL (AT END)</span><span><input id="tpl-ev-res" type="checkbox" checked /> By Res</span></label><input id="tpl-end-val" type="text" placeholder="e.g. Automation" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100" /></div>
+            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="Inherit End Property from the target Resource"><span>END PROP</span><span><input id="tpl-ep-res" type="checkbox" checked /> By Res</span></label><select id="tpl-end-slot" class="w-full bg-black border border-zinc-700 px-2 py-1 text-amber-300"></select></div>
+            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="Value written to End Property when the event ends"><span>END VAL (AT END)</span><span><input id="tpl-ev-res" type="checkbox" checked /> By Res</span></label><input id="tpl-end-val" type="text" placeholder="e.g. Automation" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100" /></div>
           </div>
           <div class="flex justify-end"><button type="submit" id="tpl-submit-btn" class="px-3.5 py-1.5 rounded bg-purple-500 text-zinc-950 font-extrabold uppercase">+ ADD TEMPLATE</button></div>
         </form>
@@ -2203,9 +1779,9 @@ HTML_UI = r"""<!DOCTYPE html>
       equality: { label: 'EQUALITY COMBINER', desc: 'True when all input values match' }
     };
 
-    let devices = [], flows = [], patchViews = ['All Patches', 'Studios', 'On-Air Tallies'], activePatchView = 'All Patches';
-    let memorySlots = [], timers = [], schedResources = [], schedTemplates = [], schedCalendars = [];
-    let syslogCfg = { enabled: false, host: '', port: 514 }, eventLogs = [];
+    let devices = [], patchViews = ['All Patches', 'Studios', 'On-Air Tallies'], activePatchView = 'All Patches';
+    let memorySlots = [], timers = [], schedResources = [], schedTemplates = [], schedCalendars = [], flows = [];
+    let syslogCfg = { enabled: false, host: '', port: 514 }, eventLogs = [], simInputs = {};
     let editingFlowId = null, draftNodes = [], draftWires = [], editingNodeId = null, pendingWireSourceId = null, wireDragMousePos = null, draggedPaletteKind = null, gridSnapSize = 20, draftTranslatorRules = [];
     let calCursorDate = new Date(), calViewMode = 'day', pendingCalendarEvents = [], draggedTemplateId = null;
 
@@ -2221,64 +1797,59 @@ HTML_UI = r"""<!DOCTYPE html>
       window._toastT = setTimeout(() => bar.classList.add('hidden'), 3000);
     }
 
-    function switchTab(tab) {
-      ['monitor', 'flows', 'devices', 'logs'].forEach(v => {
-        document.getElementById(`view-${v}`).classList.toggle('hidden', v !== tab);
-        document.getElementById(`tab-${v}`).className = v === tab
-          ? 'px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold bg-zinc-800 text-emerald-400 border border-zinc-700 transition'
-          : 'px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100 transition';
-      });
-    }
+    function applyServerState(data) {
+      devices = data.devices || [];
+      patchViews = data.patch_views || ['All Patches', 'Studios', 'On-Air Tallies'];
+      flows = data.flows || [];
+      memorySlots = data.memory_slots || [];
+      timers = data.timers || [];
+      schedResources = data.sched_resources || [];
+      schedTemplates = data.sched_templates || [];
+      schedCalendars = data.sched_calendars || [];
+      syslogCfg = data.syslog || { enabled: false, host: '', port: 514 };
+      eventLogs = data.logs || [];
+      simInputs = data.sim_inputs || {};
+      draftNodes.forEach(n => { if (n.kind === 'input' && simInputs[n.id] !== undefined) n.simActive = !!simInputs[n.id]; });
 
-    function applyServerState(msg) {
-      devices = msg.devices || [];
-      flows = msg.flows || [];
-      patchViews = msg.patch_views || patchViews;
-      memorySlots = msg.memory_slots || [];
-      timers = msg.timers || [];
-      schedResources = msg.sched_resources || [];
-      schedTemplates = msg.sched_templates || [];
-      schedCalendars = msg.sched_calendars || [];
-      syslogCfg = msg.syslog || syslogCfg;
-      eventLogs = msg.logs || [];
-      document.getElementById('syslog-enabled').checked = !!syslogCfg.enabled;
-      if (document.activeElement.id !== 'syslog-host') document.getElementById('syslog-host').value = syslogCfg.host || '';
-      if (document.activeElement.id !== 'syslog-port') document.getElementById('syslog-port').value = syslogCfg.port || 514;
       updateHeaderLiveStats();
       renderDevicesMonitor();
-      renderSavedFlowsList();
       renderRegisteredDevicesList();
+      if (document.getElementById('flows-builder-view').classList.contains('hidden')) renderSavedFlowsList();
+      else renderFlowWiresOnly();
       renderEventLogs();
-      if (!document.getElementById('memory-modal').classList.contains('hidden')) renderMemorySlotsList();
-      if (!document.getElementById('timers-modal').classList.contains('hidden')) {
-        renderTimersList();
-        renderSchedResourcesList();
-        renderSchedTemplatesList();
-      }
     }
 
     async function refreshStateFromApi() {
       try {
-        const res = await fetch('/api/state');
-        if (res.ok) {
-          const data = await res.json();
-          applyServerState(data);
-        }
-      } catch (err) {
-        console.warn('State refresh failed:', err);
-      }
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) applyServerState(await res.json());
+      } catch (_) {}
     }
 
-    function connectWebSocket() {
+    function connectWs() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${location.host}/ws`);
       ws.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'state') {
-          applyServerState(msg);
-        }
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'state') applyServerState(msg.data);
+        } catch (_) {}
       };
-      ws.onclose = () => setTimeout(connectWebSocket, 2000);
+      ws.onclose = () => setTimeout(connectWs, 2500);
+    }
+
+    function switchTab(tab) {
+      ['monitor', 'flows', 'devices', 'logs'].forEach(v => {
+        document.getElementById(`view-${v}`).classList.toggle('hidden', v !== tab);
+        document.getElementById(`tab-${v}`).className = v === tab
+          ? 'px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold bg-zinc-800 text-emerald-400 border border-zinc-700'
+          : 'px-3 py-1.5 rounded-md text-xs font-mono-tech font-bold text-zinc-400 hover:text-zinc-100';
+      });
+      if (tab === 'logs') {
+        document.getElementById('syslog-enabled').checked = !!syslogCfg.enabled;
+        document.getElementById('syslog-host').value = syslogCfg.host || '';
+        document.getElementById('syslog-port').value = syslogCfg.port || 514;
+      }
     }
 
     function updateHeaderLiveStats() {
@@ -2427,12 +1998,9 @@ HTML_UI = r"""<!DOCTYPE html>
         standby_blue: document.getElementById('bpl-standby-blue').value === 'true',
         lw_channel: document.getElementById('dev-enable-audio').checked ? document.getElementById('dev-lw-channel').value.trim() : ''
       };
-      const res = await fetch(editId ? `/api/devices/${editId}` : '/api/devices', {
-        method: editId ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) return showToast('Failed saving device.', true);
+      const url = editId ? `/api/devices/${editId}` : '/api/devices';
+      const method = editId ? 'PUT' : 'POST';
+      await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       closeDeviceModal();
       await refreshStateFromApi();
       showToast(`Saved device "${payload.name}".`);
@@ -2452,14 +2020,13 @@ HTML_UI = r"""<!DOCTYPE html>
     function promptNewPatchView() {
       document.getElementById('new-view-folder-name').value = '';
       document.getElementById('view-folder-modal').classList.remove('hidden');
-      setTimeout(() => document.getElementById('new-view-folder-name').focus(), 40);
     }
     function closeNewViewModal() { document.getElementById('view-folder-modal').classList.add('hidden'); }
     async function submitNewPatchView(e) {
       e.preventDefault();
       const clean = (document.getElementById('new-view-folder-name').value || '').trim();
       if (!clean) return;
-      await fetch('/api/patch-views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: clean }) });
+      await fetch('/api/views', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: clean }) });
       activePatchView = clean;
       closeNewViewModal();
       await refreshStateFromApi();
@@ -2486,11 +2053,11 @@ HTML_UI = r"""<!DOCTYPE html>
 
     async function toggleFlowEnabled(id) {
       const f = flows.find(x => x.id === id);
-      if (f) {
-        await fetch(`/api/flows/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !f.enabled }) });
-        await refreshStateFromApi();
-      }
+      if (!f) return;
+      await fetch(`/api/flows/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...f, enabled: !f.enabled }) });
+      await refreshStateFromApi();
     }
+
     async function deleteSavedFlow(id) {
       await fetch(`/api/flows/${id}`, { method: 'DELETE' });
       await refreshStateFromApi();
@@ -2523,9 +2090,9 @@ HTML_UI = r"""<!DOCTYPE html>
     }
 
     function closeFlowEditor() {
-      flows = flows.filter(f => f.id !== '__preview__');
       document.getElementById('flows-builder-view').classList.add('hidden');
       document.getElementById('flows-list-view').classList.remove('hidden');
+      renderSavedFlowsList();
     }
 
     async function saveCurrentFlow() {
@@ -2536,11 +2103,9 @@ HTML_UI = r"""<!DOCTYPE html>
         nodes: draftNodes,
         wires: draftWires
       };
-      await fetch(editingFlowId ? `/api/flows/${editingFlowId}` : '/api/flows', {
-        method: editingFlowId ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+      const url = editingFlowId ? `/api/flows/${editingFlowId}` : '/api/flows';
+      const method = editingFlowId ? 'PUT' : 'POST';
+      await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       closeFlowEditor();
       await refreshStateFromApi();
       showToast(`Saved & applied patch "${payload.name}".`);
@@ -2567,7 +2132,7 @@ HTML_UI = r"""<!DOCTYPE html>
         delay: { delay_ms: 1000, reset_on_change: true, output_value_mode: 'start', cancel_value: '', clear_after: false, clear_value: 'False' },
         output: { device_id: devices[0]?.id || '', segment: 'red', action: 'follow', pattern: 'solid', bpl_mode: 'steady_on', gpo_pin: 1, memory_slot_id: memorySlots[0]?.id || '', mem_action: 'trigger', timer_id: timers[0]?.id || '', timer_action: 'Enabled' }
       };
-      draftNodes.push({ id, kind, enabled: true, title: titles[kind] || 'Node', x, y, config: configs[kind] || {} });
+      draftNodes.push({ id, kind, enabled: true, title: titles[kind] || 'Node', x, y, config: configs[kind] || {}, simActive: false });
       renderFlowCanvas();
       openNodeConfigModal(id);
     }
@@ -2784,42 +2349,105 @@ HTML_UI = r"""<!DOCTYPE html>
     async function toggleDraftInputSim(id, e) {
       e.stopPropagation();
       const n = draftNodes.find(x => x.id === id);
-      if (!n) return;
-      n.simActive = !n.simActive;
+      if (n) n.simActive = !n.simActive;
       renderFlowCanvas();
-      await fetch(`/api/sim-input/${id}`, { method: 'POST' });
-      if (!editingFlowId) {
-        await fetch('/api/sim-preview', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: document.getElementById('flow-editor-name').value.trim() || 'Draft Preview',
-            nodes: draftNodes,
-            wires: draftWires
-          })
-        });
-      }
-      await refreshStateFromApi();
+      try {
+        const res = await fetch(`/api/sim-input/${id}`, { method: 'POST' });
+        if (res.ok) {
+          const data = await res.json();
+          if (n) n.simActive = !!data.active;
+          renderFlowCanvas();
+          await refreshStateFromApi();
+        }
+      } catch (_) {}
     }
+
+    function getPortCenterCoords(nodeId, type) {
+      const c = document.getElementById('flow-canvas');
+      const el = c ? c.querySelector(`[data-${type === 'out' ? 'output' : 'input'}-port-node="${nodeId}"]`) : null;
+      if (c && el) {
+        const cr = c.getBoundingClientRect(), pr = el.getBoundingClientRect();
+        return { x: (pr.left - cr.left) + c.scrollLeft + pr.width / 2, y: (pr.top - cr.top) + c.scrollTop + pr.height / 2 };
+      }
+      const n = draftNodes.find(x => x.id === nodeId);
+      return n ? { x: type === 'out' ? n.x + 200 : n.x, y: n.y + 38 } : { x: 0, y: 0 };
+    }
+
+    function startWireFromPort(id, e) {
+      e.stopPropagation();
+      e.preventDefault();
+      pendingWireSourceId = id;
+      document.getElementById('flow-wire-hint').classList.remove('hidden');
+      const canvas = document.getElementById('flow-canvas');
+      const onMove = (ev) => {
+        const r = canvas.getBoundingClientRect();
+        wireDragMousePos = { x: ev.clientX - r.left + canvas.scrollLeft, y: ev.clientY - r.top + canvas.scrollTop };
+        renderFlowWiresOnly();
+      };
+      const onUp = (ev) => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        const tp = ev.target && ev.target.closest ? ev.target.closest('[data-input-port-node]') : null;
+        if (tp) finishWireConnection(tp.getAttribute('data-input-port-node'));
+        wireDragMousePos = null;
+        renderFlowWiresOnly();
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    }
+
+    function finishWireConnection(targetId) {
+      if (pendingWireSourceId && targetId && pendingWireSourceId !== targetId && !draftWires.some(w => w.from === pendingWireSourceId && w.to === targetId)) {
+        draftWires.push({ id: 'w-' + Math.random().toString(36).substring(2, 7), from: pendingWireSourceId, to: targetId });
+      }
+      pendingWireSourceId = null;
+      wireDragMousePos = null;
+      document.getElementById('flow-wire-hint').classList.add('hidden');
+      renderFlowCanvas();
+    }
+
+    function completeWireToPort(targetId, e) {
+      e.stopPropagation();
+      e.preventDefault();
+      finishWireConnection(targetId);
+    }
+
+    function cancelPendingWire(e) {
+      if (['flow-canvas', 'flow-wires-svg', 'flow-nodes-layer'].includes(e.target.id) && pendingWireSourceId) {
+        pendingWireSourceId = null;
+        wireDragMousePos = null;
+        document.getElementById('flow-wire-hint').classList.add('hidden');
+        renderFlowWiresOnly();
+      }
+    }
+
+    function removeDraftWire(id) {
+      draftWires = draftWires.filter(w => w.id !== id);
+      renderFlowCanvas();
+    }
+
+    function beginDragFlowNode(e, id) {
+      if (e.target.closest('.flow-port') || e.target.tagName === 'BUTTON') return;
+      const n = draftNodes.find(x => x.id === id);
+      if (!n) return;
+      const sx = e.clientX - n.x, sy = e.clientY - n.y;
+      const mv = (ev) => { n.x = snap(ev.clientX - sx); n.y = snap(ev.clientY - sy); renderFlowCanvas(); };
+      const up = () => { window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); };
+      window.addEventListener('mousemove', mv);
+      window.addEventListener('mouseup', up);
+    }
+
     function renderFlowWiresOnly() {
       const svg = document.getElementById('flow-wires-svg');
       if (!svg) return;
       const activeIds = new Set(draftNodes.filter(n => n.simActive && n.enabled !== false).map(n => n.id));
-      let changed = true;
-      while (changed) {
-        changed = false;
-        draftWires.forEach(w => {
-          const dst = draftNodes.find(n => n.id === w.to);
-          if (activeIds.has(w.from) && dst && dst.enabled !== false && !activeIds.has(w.to)) {
-            activeIds.add(w.to);
-            changed = true;
-          }
-        });
+      for (let i = 0; i < draftNodes.length; i++) {
+        draftWires.forEach(w => { if (activeIds.has(w.from)) activeIds.add(w.to); });
       }
       let html = draftWires.map(w => {
         const p1 = getPortCenterCoords(w.from, 'out'), p2 = getPortCenterCoords(w.to, 'in'), dx = Math.max(40, Math.abs(p2.x - p1.x) * 0.5);
-        const on = activeIds.has(w.from);
-        return `<path d="M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}" fill="none" stroke="${on ? '#10b981' : '#52525b'}" stroke-width="${on ? '3' : '2.5'}" class="cursor-pointer hover:stroke-red-500" onclick="removeDraftWire('${w.id}')"/>`;
+        const isActive = activeIds.has(w.from);
+        return `<path d="M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}" fill="none" stroke="${isActive ? '#10b981' : '#52525b'}" stroke-width="${isActive ? '3' : '2.2'}" class="cursor-pointer hover:stroke-red-500" onclick="removeDraftWire('${w.id}')"/>`;
       }).join('');
       if (pendingWireSourceId && wireDragMousePos) {
         const p1 = getPortCenterCoords(pendingWireSourceId, 'out'), dx = Math.max(40, Math.abs(wireDragMousePos.x - p1.x) * 0.5);
@@ -2831,16 +2459,8 @@ HTML_UI = r"""<!DOCTYPE html>
     function renderFlowCanvas() {
       const layer = document.getElementById('flow-nodes-layer');
       const activeIds = new Set(draftNodes.filter(n => n.simActive && n.enabled !== false).map(n => n.id));
-      let changed = true;
-      while (changed) {
-        changed = false;
-        draftWires.forEach(w => {
-          const dst = draftNodes.find(n => n.id === w.to);
-          if (activeIds.has(w.from) && dst && dst.enabled !== false && !activeIds.has(w.to)) {
-            activeIds.add(w.to);
-            changed = true;
-          }
-        });
+      for (let i = 0; i < draftNodes.length; i++) {
+        draftWires.forEach(w => { if (activeIds.has(w.from)) activeIds.add(w.to); });
       }
       layer.innerHTML = draftNodes.map(n => {
         const isIn = n.kind === 'input', isOut = n.kind === 'output', isBypass = n.enabled === false;
@@ -2859,7 +2479,7 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="${hdr} px-2.5 py-1 border-b text-[10px] font-extrabold flex justify-between items-center rounded-t-[5px]">
             <span class="truncate">${n.title}</span>
             <div class="flex items-center gap-1 shrink-0">
-              ${isIn ? `<button onclick="toggleDraftInputSim('${n.id}',event)" class="px-1.5 py-0.5 rounded text-[9px] font-extrabold ${n.simActive ? 'bg-emerald-500 text-zinc-950' : 'bg-zinc-800 text-zinc-300 hover:bg-emerald-500 hover:text-zinc-950'}">TEST</button>` : ''}
+              ${isIn ? `<button onclick="toggleDraftInputSim('${n.id}',event)" class="px-1.5 py-0.5 rounded text-[9px] font-extrabold ${n.simActive ? 'bg-emerald-500 text-zinc-950' : 'bg-zinc-800 text-zinc-300'}">TEST</button>` : ''}
               <button onclick="toggleNodeBypass('${n.id}',event)" class="px-1 text-[9px] text-zinc-400">&#9208;</button>
               <button onclick="event.stopPropagation();openNodeConfigModal('${n.id}')" class="px-1 text-zinc-300">&#9881;</button>
             </div>
@@ -2874,9 +2494,48 @@ HTML_UI = r"""<!DOCTYPE html>
       renderFlowWiresOnly();
     }
 
-    // -----------------------------------------------------------------------
-    // Timers & Calendar Scheduling Subtabs
-    // -----------------------------------------------------------------------
+    function toggleMemorySlotFormFields() {
+      const t = document.getElementById('new-mem-slot-type').value;
+      document.getElementById('mem-numeric-fields').classList.toggle('hidden', t !== 'numeric');
+      document.getElementById('mem-builder-fields').classList.toggle('hidden', t !== 'string_builder');
+    }
+    function openMemorySlotsModal() {
+      toggleMemorySlotFormFields();
+      renderMemorySlotsList();
+      document.getElementById('memory-modal').classList.remove('hidden');
+    }
+    function closeMemorySlotsModal() { document.getElementById('memory-modal').classList.add('hidden'); }
+    function renderMemorySlotsList() {
+      document.getElementById('memory-slots-list').innerHTML = memorySlots.map(s => `<div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
+        <div><span class="font-bold text-zinc-100">${s.name}</span> <span class="text-[9px] px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-amber-300 uppercase">${s.type}</span><div class="text-[10px] text-zinc-400">SlotValue: <span class="text-emerald-400 font-bold">${s.value}</span></div></div>
+        <div class="flex gap-1.5"><button onclick="toggleMemSlot('${s.id}')" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-amber-300 font-bold text-[10px]">TRIGGER</button><button onclick="deleteMemSlot('${s.id}')" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
+      </div>`).join('');
+    }
+    async function toggleMemSlot(id) { await fetch(`/api/memory-slots/${id}/toggle`, { method: 'POST' }); await refreshStateFromApi(); renderMemorySlotsList(); }
+    async function deleteMemSlot(id) { await fetch(`/api/memory-slots/${id}`, { method: 'DELETE' }); await refreshStateFromApi(); renderMemorySlotsList(); }
+    async function createMemorySlot(e) {
+      e.preventDefault();
+      await fetch('/api/memory-slots', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: document.getElementById('new-mem-slot-type').value,
+          name: document.getElementById('new-mem-slot-name').value.trim(),
+          value: document.getElementById('new-mem-slot-val').value.trim() || false,
+          startup_state: document.getElementById('new-mem-startup-state').value,
+          startup_value: document.getElementById('new-mem-startup-val').value.trim(),
+          persistent: document.getElementById('new-mem-persistent').checked,
+          range: document.getElementById('new-mem-range').value.trim(),
+          loop_action: document.getElementById('new-mem-loop').value,
+          included_slots: document.getElementById('new-mem-included').value.trim(),
+          pattern: document.getElementById('new-mem-pattern').value.trim()
+        })
+      });
+      document.getElementById('new-mem-slot-name').value = '';
+      await refreshStateFromApi();
+      renderMemorySlotsList();
+    }
+
+    // Timers & Calendar Scheduling
     function switchSchedSubtab(tab) {
       ['timers', 'resources', 'templates', 'calendars'].forEach(t => {
         document.getElementById(`sched-pane-${t}`).classList.toggle('hidden', t !== tab);
@@ -2910,49 +2569,59 @@ HTML_UI = r"""<!DOCTYPE html>
     function renderTimersList() {
       document.getElementById('timers-list').innerHTML = timers.map(t => `<div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
         <div><span class="font-bold text-zinc-100">${t.name}</span> <span class="text-[9px] px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-cyan-300 uppercase">${t.timer_type}</span><div class="text-[10px] text-zinc-400">Elapsed: <span class="${t.elapsed ? 'text-emerald-400 font-bold' : ''}">${t.elapsed ? 'True' : 'False'}</span></div></div>
-        <div class="flex gap-1.5"><button onclick="fetch('/api/timers/${t.id}',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:${!t.enabled}})}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-200 font-bold text-[10px]">${t.enabled ? 'DISABLE' : 'ENABLE'}</button><button onclick="fetch('/api/timers/${t.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
+        <button onclick="deleteTimer('${t.id}')" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button>
       </div>`).join('');
     }
+    async function deleteTimer(id) { await fetch(`/api/timers/${id}`, { method: 'DELETE' }); await refreshStateFromApi(); renderTimersList(); }
     async function createTimer(e) {
       e.preventDefault();
       const days = Array.from(document.querySelectorAll('input[name="timer-dow"]:checked')).map(c => parseInt(c.value, 10));
-      await fetch('/api/timers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        name: document.getElementById('new-timer-name').value.trim(),
-        timer_type: document.getElementById('new-timer-type').value,
-        days,
-        start_time: document.getElementById('new-timer-start-time').value,
-        end_time: document.getElementById('new-timer-end-time').value,
-        interval_ms: parseInt(document.getElementById('new-timer-ms').value, 10) || 5000,
-        autoreset: document.getElementById('new-timer-autoreset').checked,
-        start_dt: document.getElementById('new-timer-start-dt').value,
-        end_dt: document.getElementById('new-timer-end-dt').value,
-        enabled: document.getElementById('new-timer-enabled').checked
-      }) });
+      await fetch('/api/timers', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: document.getElementById('new-timer-name').value.trim(),
+          timer_type: document.getElementById('new-timer-type').value,
+          days,
+          start_time: document.getElementById('new-timer-start-time').value,
+          end_time: document.getElementById('new-timer-end-time').value,
+          interval_ms: parseInt(document.getElementById('new-timer-ms').value, 10) || 5000,
+          autoreset: document.getElementById('new-timer-autoreset').checked,
+          start_dt: document.getElementById('new-timer-start-dt').value,
+          end_dt: document.getElementById('new-timer-end-dt').value,
+          enabled: document.getElementById('new-timer-enabled').checked
+        })
+      });
       document.getElementById('new-timer-name').value = '';
       await refreshStateFromApi();
+      renderTimersList();
     }
 
     function renderSchedResourcesList() {
       document.getElementById('sched-resources-list').innerHTML = schedResources.map(r => `
         <div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
           <div class="flex items-center gap-2"><span class="w-3 h-3 rounded" style="background:${r.color}"></span><div><div class="font-bold text-zinc-100">${r.name}</div><div class="text-[10px] text-zinc-400">${r.description || ''}</div></div></div>
-          <button onclick="fetch('/api/sched/resources/${r.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
+          <button onclick="deleteSchedResource('${r.id}')" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
         </div>
       `).join('');
     }
+    async function deleteSchedResource(id) { await fetch(`/api/sched/resources/${id}`, { method: 'DELETE' }); await refreshStateFromApi(); renderSchedResourcesList(); }
     async function createSchedResource(e) {
       e.preventDefault();
-      await fetch('/api/sched/resources', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        name: document.getElementById('res-name').value.trim(),
-        description: document.getElementById('res-desc').value.trim(),
-        color: document.getElementById('res-color').value,
-        start_slot_id: document.getElementById('res-start-slot').value,
-        start_value: document.getElementById('res-start-val').value.trim(),
-        end_slot_id: document.getElementById('res-end-slot').value,
-        end_value: document.getElementById('res-end-val').value.trim()
-      }) });
+      await fetch('/api/sched/resources', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: document.getElementById('res-name').value.trim(),
+          description: document.getElementById('res-desc').value.trim(),
+          color: document.getElementById('res-color').value,
+          start_slot_id: document.getElementById('res-start-slot').value,
+          start_value: document.getElementById('res-start-val').value.trim(),
+          end_slot_id: document.getElementById('res-end-slot').value,
+          end_value: document.getElementById('res-end-val').value.trim()
+        })
+      });
       document.getElementById('res-name').value = '';
       await refreshStateFromApi();
+      renderSchedResourcesList();
     }
 
     function renderSchedTemplatesList() {
@@ -2961,7 +2630,7 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="flex items-center gap-2"><span class="w-3 h-3 rounded" style="background:${t.color}"></span><div><div class="font-bold text-zinc-100">${t.name} <span class="text-[9px] text-cyan-300">[${t.timer_type.toUpperCase()} &bull; ${t.duration}]</span></div><div class="text-[10px] text-zinc-400">Start Val: ${t.start_val_by_res ? '&lt;AssignedByResource&gt;' : (t.start_value || '—')} &bull; End Val: ${t.end_val_by_res ? '&lt;AssignedByResource&gt;' : (t.end_value || '—')}</div></div></div>
           <div class="flex items-center gap-1.5">
             <button onclick="editSchedTemplate('${t.id}')" class="px-2 py-1 rounded bg-sky-950/70 border border-sky-800 text-sky-300 text-[10px] font-bold">EDIT</button>
-            <button onclick="fetch('/api/sched/templates/${t.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
+            <button onclick="deleteSchedTemplate('${t.id}')" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
           </div>
         </div>
       `).join('');
@@ -2994,12 +2663,14 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('tpl-submit-btn').textContent = '+ ADD TEMPLATE';
       document.getElementById('tpl-name').value = '';
     }
+    async function deleteSchedTemplate(id) { await fetch(`/api/sched/templates/${id}`, { method: 'DELETE' }); await refreshStateFromApi(); renderSchedTemplatesList(); }
     async function saveSchedTemplate(e) {
       e.preventDefault();
       const editId = document.getElementById('tpl-edit-id').value;
       const payload = {
         name: document.getElementById('tpl-name').value.trim(),
         timer_type: document.getElementById('tpl-type').value,
+        days: [1, 2, 3, 4, 5],
         duration: document.getElementById('tpl-duration').value.trim() || '01:00:00',
         color: document.getElementById('tpl-color').value,
         color_by_resource: document.getElementById('tpl-color-by-res').checked,
@@ -3012,33 +2683,13 @@ HTML_UI = r"""<!DOCTYPE html>
         end_val_by_res: document.getElementById('tpl-ev-res').checked,
         end_value: document.getElementById('tpl-end-val').value.trim()
       };
-      await fetch(editId ? `/api/sched/templates/${editId}` : '/api/sched/templates', {
-        method: editId ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+      const url = editId ? `/api/sched/templates/${editId}` : '/api/sched/templates';
+      const method = editId ? 'PUT' : 'POST';
+      await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       resetSchedTemplateForm();
       await refreshStateFromApi();
+      renderSchedTemplatesList();
       showToast(editId ? `Updated template "${payload.name}".` : `Created template "${payload.name}".`);
-    }
-    async function createSchedTemplate(e) {
-      e.preventDefault();
-      await fetch('/api/sched/templates', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        name: document.getElementById('tpl-name').value.trim(),
-        timer_type: document.getElementById('tpl-type').value,
-        duration: document.getElementById('tpl-duration').value.trim() || '01:00:00',
-        color: document.getElementById('tpl-color').value,
-        color_by_resource: document.getElementById('tpl-color-by-res').checked,
-        start_prop_by_res: document.getElementById('tpl-sp-res').checked,
-        start_slot_id: document.getElementById('tpl-start-slot').value,
-        start_val_by_res: document.getElementById('tpl-sv-res').checked,
-        start_value: document.getElementById('tpl-start-val').value.trim(),
-        end_prop_by_res: document.getElementById('tpl-ep-res').checked,
-        end_slot_id: document.getElementById('tpl-end-slot').value,
-        end_val_by_res: document.getElementById('tpl-ev-res').checked,
-        end_value: document.getElementById('tpl-end-val').value.trim()
-      }) });
-      document.getElementById('tpl-name').value = '';
     }
 
     function setCalendarViewMode(m) {
@@ -3074,11 +2725,7 @@ HTML_UI = r"""<!DOCTYPE html>
         end_time: `${pad(endHour)}:00:00`,
         start_dt: `${dateStr}T${pad(hour)}:00:00`,
         end_dt: `${dateStr}T${pad(endHour)}:00:00`,
-        start_slot_id: tpl.start_prop_by_res ? res.start_slot_id : tpl.start_slot_id,
-        start_value: tpl.start_val_by_res ? res.start_value : tpl.start_value,
-        end_slot_id: tpl.end_prop_by_res ? res.end_slot_id : tpl.end_slot_id,
-        end_value: tpl.end_val_by_res ? res.end_value : tpl.end_value,
-        color: tpl.color_by_res ? res.color : tpl.color,
+        color: tpl.color_by_resource ? res.color : tpl.color,
         resource_id: res.id,
         template_id: tpl.id,
         enabled: true
@@ -3094,8 +2741,9 @@ HTML_UI = r"""<!DOCTYPE html>
       }
       pendingCalendarEvents = [];
       await refreshStateFromApi();
-      showToast('Applied scheduled Resource Events to PULSEGRID Timer Engine.');
+      renderTimersList();
       renderCalendarWorkspace();
+      showToast('Applied scheduled Resource Events to PULSEGRID Timer Engine.');
     }
 
     function renderCalendarWorkspace() {
@@ -3155,19 +2803,21 @@ HTML_UI = r"""<!DOCTYPE html>
     }
     async function saveSyslogConfig(e) {
       e.preventDefault();
-      await fetch('/api/syslog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        enabled: document.getElementById('syslog-enabled').checked,
-        host: document.getElementById('syslog-host').value.trim(),
-        port: parseInt(document.getElementById('syslog-port').value, 10) || 514
-      }) });
+      await fetch('/api/syslog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: document.getElementById('syslog-enabled').checked, host: document.getElementById('syslog-host').value.trim(), port: parseInt(document.getElementById('syslog-port').value, 10) || 514 }) });
       await refreshStateFromApi();
       showToast('Syslog settings saved.');
     }
     async function sendTestSyslog() { await fetch('/api/syslog/test', { method: 'POST' }); await refreshStateFromApi(); showToast('Test syslog packet sent.'); }
-    async function clearEventLogs() { await fetch('/api/logs', { method: 'DELETE' }); await refreshStateFromApi(); showToast('Logs cleared.'); }
+    function exportPlaintextLogs() {
+      const blob = new Blob([eventLogs.map(e => `${e.ts} [${e.level}] [${e.category}] ${e.message}`).join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'pulsegrid-logs.txt'; a.click();
+    }
+    async function clearEventLogs() { await fetch('/api/logs/clear', { method: 'POST' }); await refreshStateFromApi(); showToast('Logs cleared.'); }
 
-    refreshStateFromApi();
-    connectWebSocket();
+    window.addEventListener('DOMContentLoaded', async () => {
+      await refreshStateFromApi();
+      connectWs();
+    });
   </script>
 </body>
 </html>
@@ -3175,5 +2825,10 @@ HTML_UI = r"""<!DOCTYPE html>
 
 
 @app.get("/", response_class=HTMLResponse)
-async def serve_index() -> str:
-    return HTML_UI
+async def serve_index() -> HTMLResponse:
+    return HTMLResponse(content=INDEX_HTML)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="0.0.0.0", port=int(os.environ.get("PORT", 8180)), reload=False)
