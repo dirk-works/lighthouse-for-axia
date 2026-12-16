@@ -326,111 +326,6 @@ class LwrpManager:
                 dev["_logged_unparsed_lvl"] = True
                 self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Raw LWRP LVL line: {line}", "INFO", self.ctrl.state.get("syslog"))
             return
-            except Exception as exc:
-                if dev.get("connected", True):
-                    dev["connected"] = False
-                    self.ctrl.logger.log("LWRP", f"Disconnected from {dev['name']} ({host}:{port}): {exc}", "WARN", self.ctrl.state.get("syslog"))
-            finally:
-                self.writers.pop(dev_id, None)
-                if writer:
-                    try:
-                        writer.close()
-                    except Exception:
-                        pass
-            await asyncio.sleep(4.0)
-
-    async def _lvl_poll_loop(self, dev_id: str, writer: asyncio.StreamWriter) -> None:
-        """Poll LWRP LVL meters for the matched SRC/DST port (or ports 1..8) over TCP 93."""
-        try:
-            while True:
-                dev = next((d for d in self.ctrl.state.get("devices", []) if d["id"] == dev_id), None)
-                if dev and dev.get("enable_audio"):
-                    target_cmd = dev.get("_lwrp_lvl_cmd")
-                    if target_cmd:
-                        writer.write(f"{target_cmd}\r\n".encode("utf-8"))
-                    else:
-                        # Query SRC/DST channel table and poll ports 1..8 until channel is mapped
-                        cmds = ["SRC", "DST"]
-                        for ch in range(1, 9):
-                            cmds.append(f"LVL SRC {ch}")
-                            cmds.append(f"LVL DST {ch}")
-                        writer.write(("\r\n".join(cmds) + "\r\n").encode("utf-8"))
-                    await writer.drain()
-                await asyncio.sleep(0.25)
-        except asyncio.CancelledError:
-            return
-        except Exception:
-            return
-
-    async def _handle_lwrp_line(self, dev: Dict[str, Any], line: str) -> None:
-        # Parse GPI <port> <5-char mask> (e.g., GPI 1 lHHHH)
-        m_gpi = re.match(r"^GPI\s+(\S+)\s+([lLhHxX]{5})", line)
-        if m_gpi:
-            port_str, mask = m_gpi.group(1), m_gpi.group(2)
-            active_low = dev.get("active_low", True)
-            gpi_states = dev.setdefault("gpi_states", {str(i): False for i in range(1, 6)})
-            for idx, ch in enumerate(mask, start=1):
-                is_active = (ch == "l") if active_low else (ch == "H")
-                gpi_states[str(idx)] = is_active
-            self.ctrl.gpi_cache[(dev["host"], str(port_str))] = {i: gpi_states[str(i)] for i in range(1, 6)}
-            await self.ctrl.evaluate_and_apply()
-            return
-
-        # Parse Console Fader state: FACH <ch> ... ON_State:ON / ON_State:OFF (or STATE:ON)
-        m_fach = re.match(r"^FACH\s+(\d+)\b(.*)$", line, re.IGNORECASE)
-        if m_fach:
-            ch_num = int(m_fach.group(1))
-            rest = m_fach.group(2)
-        # Map Livewire channel (e.g. 18114 or 239.192.70.194) to xNode SRC/DST port number
-        m_port = re.match(r"^(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
-        if m_port and dev.get("lw_channel"):
-            direction = m_port.group(1).upper()
-            port_num = m_port.group(2)
-            rest = m_port.group(3)
-            wanted_ch = str(dev.get("lw_channel", "")).strip()
-            wanted_mcast = livewire_channel_to_multicast(wanted_ch) or ""
-            matched_ch = wanted_ch and (
-                re.search(rf"\b(?:LWCH|CH|RTPA)\s*[:=]\s*\"?{re.escape(wanted_ch)}\b", rest, re.IGNORECASE)
-                or f":{wanted_ch}" in rest
-                or f" {wanted_ch}" in rest
-            )
-            matched_ip = wanted_mcast and (wanted_mcast in rest)
-            if matched_ch or matched_ip:
-                if dev.get("_lwrp_lvl_cmd") != f"LVL {direction} {port_num}":
-                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Mapped CH {wanted_ch} ({wanted_mcast}) -> {direction} {port_num}", "INFO", self.ctrl.state.get("syslog"))
-                dev["_lwrp_lvl_cmd"] = f"LVL {direction} {port_num}"
-                dev["_lwrp_matched_dir"] = direction
-                dev["_lwrp_matched_port"] = port_num
-            return
-
-        # Parse LWRP Audio Level: LVL SRC 1 L:-14.2 R:-13.8 or LVL DST 1 PEAK_L:-142 PEAK_R:-138 ...
-        m_lvl = re.match(r"^LVL\s+(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
-        if m_lvl:
-            direction = m_lvl.group(1).upper()
-            port_num = m_lvl.group(2)
-            rest = m_lvl.group(3)
-            matched_dir = dev.get("_lwrp_matched_dir")
-            matched_port = dev.get("_lwrp_matched_port")
-            if matched_dir and matched_port and (direction != matched_dir or port_num != matched_port):
-                return
-            db_matches = re.findall(r"(?:PEAK_[LR]|RMS_[LR]|[LR])\s*:\s*(-?\d+(?:\.\d+)?)", rest, re.IGNORECASE)
-            if db_matches:
-                vals = []
-                for raw_v in db_matches:
-                    v = float(raw_v)
-                    # Axia xNode LWRP LVL reports levels as integer tenths of a dB (e.g. -85 => -8.5 dBFS, -142 => -14.2 dBFS)
-                    if "." not in raw_v:
-                        v = v / 10.0
-                    vals.append(v)
-                peak_db = max(vals)
-                if not matched_dir and peak_db <= -59.5 and dev.get("audio_db", -60.0) > -59.5:
-                    return
-                peak_db = max(-60.0, min(0.0, peak_db))
-                if not dev.get("_logged_first_lvl"):
-                    dev["_logged_first_lvl"] = True
-                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Receiving LWRP LVL ({direction} {port_num}): {round(peak_db, 1)} dBFS (raw: {rest.strip()})", "INFO", self.ctrl.state.get("syslog"))
-                dev["audio_db"] = round(peak_db, 1)
-                dev["_last_lwrp_lvl_ts"] = time.monotonic()
 
     async def set_gpo_pins(self, dev: Dict[str, Any], desired_pins: Dict[int, bool]) -> None:
         if dev.get("enable_gpio") is False:
@@ -1172,6 +1067,20 @@ async def update_flow(flow_id: str, payload: FlowIn) -> JSONResponse:
     save_state(controller.state)
     controller.audio.sync_streams()
     await controller.evaluate_and_apply()
+    await controller.broadcast_state()
+    return JSONResponse(flow)
+
+
+@app.delete("/api/flows/{flow_id}")
+async def delete_flow(flow_id: str) -> JSONResponse:
+    controller.state["flows"] = [f for f in controller.state.get("flows", []) if f["id"] != flow_id]
+    save_state(controller.state)
+    controller.audio.sync_streams()
+    await controller.evaluate_and_apply()
+    await controller.broadcast_state()
+    return JSONResponse({"ok": True})
+
+
 class SimInputIn(BaseModel):
     draft_flow: Optional[Dict[str, Any]] = None
 
