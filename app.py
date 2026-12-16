@@ -1478,23 +1478,27 @@ async def api_delete_calendar(cal_id: str) -> Dict[str, Any]:
 @app.post("/api/sim-input/{node_id}")
 async def api_toggle_sim_input(node_id: str) -> Dict[str, Any]:
     sim_inputs[node_id] = not sim_inputs.get(node_id, False)
+    store.add_log("PATCH", f"Simulated Start Point '{node_id}' -> {'ACTIVE' if sim_inputs[node_id] else 'IDLE'}")
     await evaluate_all_flows()
     return {"node_id": node_id, "active": sim_inputs[node_id]}
 
 
-@app.post("/api/syslog")
-async def api_save_syslog(body: SyslogPayload) -> Dict[str, Any]:
-    store.syslog = body.model_dump()
-    store.save()
-    store.add_log("SYSLOG", f"Syslog {'ENABLED -> ' + body.host + ':' + str(body.port) if body.enabled else 'DISABLED'}")
-    await broadcast_full_state()
-    return store.syslog
-
-
-@app.post("/api/syslog/test")
-async def api_test_syslog() -> Dict[str, Any]:
-    store.add_log("SYSLOG", "Test syslog packet dispatched from PULSEGRID")
-    await broadcast_full_state()
+@app.post("/api/sim-preview")
+async def api_sim_preview_patch(body: Dict[str, Any]) -> Dict[str, Any]:
+    # Evaluates an unsaved draft patch in real time when clicking TEST inside the editor
+    temp_flow = {
+        "id": "__preview__",
+        "name": body.get("name", "Preview"),
+        "enabled": True,
+        "nodes": body.get("nodes", []),
+        "wires": body.get("wires", []),
+    }
+    existing_idx = next((i for i, f in enumerate(store.flows) if f.get("id") == "__preview__"), None)
+    if existing_idx is not None:
+        store.flows[existing_idx] = temp_flow
+    else:
+        store.flows.append(temp_flow)
+    await evaluate_all_flows()
     return {"ok": True}
 
 
@@ -2519,6 +2523,7 @@ HTML_UI = r"""<!DOCTYPE html>
     }
 
     function closeFlowEditor() {
+      flows = flows.filter(f => f.id !== '__preview__');
       document.getElementById('flows-builder-view').classList.add('hidden');
       document.getElementById('flows-list-view').classList.remove('hidden');
     }
@@ -2778,67 +2783,43 @@ HTML_UI = r"""<!DOCTYPE html>
 
     async function toggleDraftInputSim(id, e) {
       e.stopPropagation();
-      await fetch(`/api/sim-input/${id}`, { method: 'POST' });
-    }
-
-    function startWireFromPort(id, e) {
-      e.stopPropagation(); e.preventDefault();
-      pendingWireSourceId = id;
-      document.getElementById('flow-wire-hint').classList.remove('hidden');
-      const canvas = document.getElementById('flow-canvas');
-      const onMove = (ev) => {
-        const r = canvas.getBoundingClientRect();
-        wireDragMousePos = { x: ev.clientX - r.left + canvas.scrollLeft, y: ev.clientY - r.top + canvas.scrollTop };
-        renderFlowWiresOnly();
-      };
-      const onUp = (ev) => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-        const tp = ev.target && ev.target.closest ? ev.target.closest('[data-input-port-node]') : null;
-        if (tp) finishWireConnection(tp.getAttribute('data-input-port-node'));
-        wireDragMousePos = null;
-        renderFlowWiresOnly();
-      };
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
-    }
-
-    function finishWireConnection(targetId) {
-      if (pendingWireSourceId && targetId && pendingWireSourceId !== targetId && !draftWires.some(w => w.from === pendingWireSourceId && w.to === targetId)) {
-        draftWires.push({ id: 'w-' + Math.random().toString(36).substring(2, 7), from: pendingWireSourceId, to: targetId });
-      }
-      pendingWireSourceId = null; wireDragMousePos = null;
-      document.getElementById('flow-wire-hint').classList.add('hidden');
+      const n = draftNodes.find(x => x.id === id);
+      if (!n) return;
+      n.simActive = !n.simActive;
       renderFlowCanvas();
-    }
-
-    function completeWireToPort(targetId, e) { e.stopPropagation(); e.preventDefault(); finishWireConnection(targetId); }
-    function cancelPendingWire(e) {
-      if (['flow-canvas', 'flow-wires-svg', 'flow-nodes-layer'].includes(e.target.id) && pendingWireSourceId) {
-        pendingWireSourceId = null; wireDragMousePos = null;
-        document.getElementById('flow-wire-hint').classList.add('hidden');
-        renderFlowWiresOnly();
+      await fetch(`/api/sim-input/${id}`, { method: 'POST' });
+      if (!editingFlowId) {
+        await fetch('/api/sim-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: document.getElementById('flow-editor-name').value.trim() || 'Draft Preview',
+            nodes: draftNodes,
+            wires: draftWires
+          })
+        });
       }
+      await refreshStateFromApi();
     }
-    function removeDraftWire(id) { draftWires = draftWires.filter(w => w.id !== id); renderFlowCanvas(); }
-
-    function getPortCenterCoords(nodeId, type) {
-      const c = document.getElementById('flow-canvas');
-      const el = c ? c.querySelector(`[data-${type === 'out' ? 'output' : 'input'}-port-node="${nodeId}"]`) : null;
-      if (c && el) {
-        const cr = c.getBoundingClientRect(), pr = el.getBoundingClientRect();
-        return { x: (pr.left - cr.left) + c.scrollLeft + pr.width / 2, y: (pr.top - cr.top) + c.scrollTop + pr.height / 2 };
-      }
-      const n = draftNodes.find(x => x.id === nodeId);
-      return n ? { x: type === 'out' ? n.x + 200 : n.x, y: n.y + 38 } : { x: 0, y: 0 };
-    }
-
     function renderFlowWiresOnly() {
       const svg = document.getElementById('flow-wires-svg');
       if (!svg) return;
+      const activeIds = new Set(draftNodes.filter(n => n.simActive && n.enabled !== false).map(n => n.id));
+      let changed = true;
+      while (changed) {
+        changed = false;
+        draftWires.forEach(w => {
+          const dst = draftNodes.find(n => n.id === w.to);
+          if (activeIds.has(w.from) && dst && dst.enabled !== false && !activeIds.has(w.to)) {
+            activeIds.add(w.to);
+            changed = true;
+          }
+        });
+      }
       let html = draftWires.map(w => {
         const p1 = getPortCenterCoords(w.from, 'out'), p2 = getPortCenterCoords(w.to, 'in'), dx = Math.max(40, Math.abs(p2.x - p1.x) * 0.5);
-        return `<path d="M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}" fill="none" stroke="#52525b" stroke-width="2.5" class="cursor-pointer hover:stroke-red-500" onclick="removeDraftWire('${w.id}')"/>`;
+        const on = activeIds.has(w.from);
+        return `<path d="M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}" fill="none" stroke="${on ? '#10b981' : '#52525b'}" stroke-width="${on ? '3' : '2.5'}" class="cursor-pointer hover:stroke-red-500" onclick="removeDraftWire('${w.id}')"/>`;
       }).join('');
       if (pendingWireSourceId && wireDragMousePos) {
         const p1 = getPortCenterCoords(pendingWireSourceId, 'out'), dx = Math.max(40, Math.abs(wireDragMousePos.x - p1.x) * 0.5);
@@ -2849,8 +2830,21 @@ HTML_UI = r"""<!DOCTYPE html>
 
     function renderFlowCanvas() {
       const layer = document.getElementById('flow-nodes-layer');
+      const activeIds = new Set(draftNodes.filter(n => n.simActive && n.enabled !== false).map(n => n.id));
+      let changed = true;
+      while (changed) {
+        changed = false;
+        draftWires.forEach(w => {
+          const dst = draftNodes.find(n => n.id === w.to);
+          if (activeIds.has(w.from) && dst && dst.enabled !== false && !activeIds.has(w.to)) {
+            activeIds.add(w.to);
+            changed = true;
+          }
+        });
+      }
       layer.innerHTML = draftNodes.map(n => {
         const isIn = n.kind === 'input', isOut = n.kind === 'output', isBypass = n.enabled === false;
+        const isActive = !isBypass && activeIds.has(n.id);
         const hdr = isIn ? 'bg-emerald-950/90 border-emerald-800 text-emerald-300' : (isOut ? 'bg-sky-950/90 border-sky-800 text-sky-300' : (n.kind === 'translator' ? 'bg-purple-950/90 border-purple-800 text-purple-300' : (n.kind === 'delay' ? 'bg-cyan-950/90 border-cyan-800 text-cyan-300' : 'bg-amber-950/90 border-amber-800 text-amber-300')));
         let body = n.kind.toUpperCase();
         if (isIn) body = `${(n.config.source_type || 'gpi').toUpperCase()} (${n.config.host || n.config.sil_src || 'SLOT'})`;
@@ -2861,11 +2855,11 @@ HTML_UI = r"""<!DOCTYPE html>
           const d = devices.find(x => x.id === n.config.device_id);
           body = d ? `${d.name} (${(n.config.segment || n.config.bpl_mode || 'P' + n.config.gpo_pin).toUpperCase()})` : (n.config.device_id === '__memory_slot__' ? 'MEMORY SLOT' : 'TIMER');
         }
-        return `<div id="${n.id}" onmousedown="beginDragFlowNode(event,'${n.id}')" ondblclick="openNodeConfigModal('${n.id}')" style="left:${n.x}px;top:${n.y}px;" class="flow-node ${isBypass ? 'node-bypassed' : ''} font-mono-tech select-none">
+        return `<div id="${n.id}" onmousedown="beginDragFlowNode(event,'${n.id}')" ondblclick="openNodeConfigModal('${n.id}')" style="left:${n.x}px;top:${n.y}px;" class="flow-node ${isActive ? 'node-active' : ''} ${isBypass ? 'node-bypassed' : ''} font-mono-tech select-none">
           <div class="${hdr} px-2.5 py-1 border-b text-[10px] font-extrabold flex justify-between items-center rounded-t-[5px]">
             <span class="truncate">${n.title}</span>
             <div class="flex items-center gap-1 shrink-0">
-              ${isIn ? `<button onclick="toggleDraftInputSim('${n.id}',event)" class="px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-zinc-800 text-zinc-300 hover:bg-emerald-500 hover:text-zinc-950">TEST</button>` : ''}
+              ${isIn ? `<button onclick="toggleDraftInputSim('${n.id}',event)" class="px-1.5 py-0.5 rounded text-[9px] font-extrabold ${n.simActive ? 'bg-emerald-500 text-zinc-950' : 'bg-zinc-800 text-zinc-300 hover:bg-emerald-500 hover:text-zinc-950'}">TEST</button>` : ''}
               <button onclick="toggleNodeBypass('${n.id}',event)" class="px-1 text-[9px] text-zinc-400">&#9208;</button>
               <button onclick="event.stopPropagation();openNodeConfigModal('${n.id}')" class="px-1 text-zinc-300">&#9881;</button>
             </div>
@@ -2878,76 +2872,6 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>`;
       }).join('');
       renderFlowWiresOnly();
-    }
-
-    function beginDragFlowNode(e, id) {
-      if (e.target.closest('.flow-port') || e.target.tagName === 'BUTTON') return;
-      const n = draftNodes.find(x => x.id === id);
-      if (!n) return;
-      const sx = e.clientX - n.x, sy = e.clientY - n.y;
-      const mv = (ev) => { n.x = snap(ev.clientX - sx); n.y = snap(ev.clientY - sy); renderFlowCanvas(); };
-      const up = () => { window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); };
-      window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up);
-    }
-
-    function toggleMemorySlotFormFields() {
-      const t = document.getElementById('new-mem-slot-type').value;
-      document.getElementById('mem-numeric-fields').classList.toggle('hidden', t !== 'numeric');
-      document.getElementById('mem-sap-fields').classList.toggle('hidden', t !== 'sap_property');
-      document.getElementById('mem-builder-fields').classList.toggle('hidden', t !== 'string_builder');
-      document.getElementById('mem-timestamp-fields').classList.toggle('hidden', t !== 'timestamp');
-    }
-    function openMemorySlotsModal() {
-      document.getElementById('new-mem-sap-dev').innerHTML = devices.map(d => `<option value="${d.id}">${d.name}</option>`).join('');
-      toggleMemorySlotFormFields();
-      renderMemorySlotsList();
-      document.getElementById('memory-modal').classList.remove('hidden');
-    }
-    function closeMemorySlotsModal() { document.getElementById('memory-modal').classList.add('hidden'); }
-    function renderMemorySlotsList() {
-      document.getElementById('memory-slots-list').innerHTML = memorySlots.map(s => `<div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
-        <div><span class="font-bold text-zinc-100">${s.name}</span> <span class="text-[9px] px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-amber-300 uppercase">${s.type}</span> <span class="text-[9px] text-zinc-500">[${s.startup_state || 'LastKnown'}]</span><div class="text-[10px] text-zinc-400">SlotValue: <span class="text-emerald-400 font-bold">${s.value}</span></div></div>
-        <div class="flex gap-1.5"><button onclick="fetch('/api/memory-slots/${s.id}/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'trigger'})}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-amber-300 font-bold text-[10px]">TRIGGER</button><button onclick="fetch('/api/memory-slots/${s.id}',{method:'DELETE'}).then(refreshStateFromApi)" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 font-bold text-[10px]">DEL</button></div>
-      </div>`).join('');
-    }
-    async function createMemorySlot(e) {
-      e.preventDefault();
-      await fetch('/api/memory-slots', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        type: document.getElementById('new-mem-slot-type').value,
-        name: document.getElementById('new-mem-slot-name').value.trim(),
-        value: document.getElementById('new-mem-slot-val').value.trim(),
-        startup_state: document.getElementById('new-mem-startup-state').value,
-        startup_value: document.getElementById('new-mem-startup-val').value.trim(),
-        sap_device_id: document.getElementById('new-mem-sap-dev').value,
-        sap_prop: document.getElementById('new-mem-sap-prop').value,
-        range: document.getElementById('new-mem-range').value.trim(),
-        loop_action: document.getElementById('new-mem-loop').value,
-        included_slots: document.getElementById('new-mem-included').value.trim(),
-        pattern: document.getElementById('new-mem-pattern').value.trim(),
-        ts_format: document.getElementById('new-mem-ts-format').value,
-        persistent: document.getElementById('new-mem-persistent').checked
-      }) });
-      document.getElementById('new-mem-slot-name').value = '';
-      await refreshStateFromApi();
-    }
-    async function createMemorySlot(e) {
-      e.preventDefault();
-      await fetch('/api/memory-slots', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        type: document.getElementById('new-mem-slot-type').value,
-        name: document.getElementById('new-mem-slot-name').value.trim(),
-        value: document.getElementById('new-mem-slot-val').value.trim(),
-        startup_state: document.getElementById('new-mem-startup-state').value,
-        startup_value: document.getElementById('new-mem-startup-val').value.trim(),
-        sap_device_id: document.getElementById('new-mem-sap-dev').value,
-        sap_prop: document.getElementById('new-mem-sap-prop').value,
-        range: document.getElementById('new-mem-range').value.trim(),
-        loop_action: document.getElementById('new-mem-loop').value,
-        included_slots: document.getElementById('new-mem-included').value.trim(),
-        pattern: document.getElementById('new-mem-pattern').value.trim(),
-        ts_format: document.getElementById('new-mem-ts-format').value,
-        persistent: document.getElementById('new-mem-persistent').checked
-      }) });
-      document.getElementById('new-mem-slot-name').value = '';
     }
 
     // -----------------------------------------------------------------------
