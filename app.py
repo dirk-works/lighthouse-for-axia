@@ -1,6 +1,6 @@
 """
-LIGHTHOUSE — Enterprise Axia LWRP, Telos VX & Studio On-Air Controller
-======================================================================
+PULSEGRID — Enterprise Broadcast Telemetry, Patchbay & Scheduling Controller
+==========================================================================
 Controls:
   1. Yellowtec Litt 5-Segment Signal Towers (Red, Yellow, Green, Blue, White)
      via NotABotYet Interface for Yellowtec Litt Signaling Device (Axia LWRP)
@@ -8,16 +8,20 @@ Controls:
   3. Axia xNodes & Consoles (Quasar / Fusion / IQx) for GPIO and Livewire Audio
 
 Features:
-  - Lighthouse Patchbay Engine:
+  - Pulsegrid Patchbay Engine:
       * Start Points (GPIO PinState, Telos VX Call State, Audio Silence Sensor,
         Memory Slot Value, Timer Elapsed/Active Window)
       * List Translators (ordered switch-case rules, * wildcards, <NoChange>,
-        Regex.IsMatch, Skip startup state, Recursion protection)
+        Regex.IsMatch, Regex.Match, Skip startup state, Recursion protection)
       * Combiners (AND, OR, NAND, NOR, XOR, XNOR, NOT, PASSTHRU, RELAY,
-        EQUALITY, and millisecond DELAY with reset/cancel/clear options)
+        EQUALITY, and millisecond DELAY with reset/bypass/cancel/clear options)
       * Memory Slots (Latching, Standard, Numeric, String Builder, Timestamp,
-        Property Slot, Array Group)
-      * Timers (Day-of-Week recurring schedules, Interval ms, Date/Time)
+        Device Property Slot, Array Group)
+      * Timers & Calendar Scheduling Module:
+          - Timers (Day-of-Week recurring schedules, Interval ms, Date/Time)
+          - Resources (Target containers with color & default Start/End actions)
+          - Templates (One-Time / Recurring event blocks with Assigned-By-Resource)
+          - Calendars (Drag-and-drop Day / Week / Month / List visual schedule)
       * End Points (Litt Segments, On-Air Light patterns, Console/xNode GPO,
         Memory Slot actions, Timer control actions, native Swap toggle)
   - Real-Time Livewire RTP Audio Silence Sensor & dBFS VU Metering
@@ -28,14 +32,13 @@ Features:
 import asyncio
 import json
 import logging
+import math
 import os
 import re
-import socket
-import struct
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, PlainTextResponse
@@ -45,16 +48,327 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("lighthouse")
+logger = logging.getLogger("pulsegrid")
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 os.makedirs(DATA_DIR, exist_ok=True)
-STATE_FILE = os.path.join(DATA_DIR, "lighthouse_state.json")
+STATE_FILE = os.path.join(DATA_DIR, "pulsegrid_state.json")
 
-app = FastAPI(title="Lighthouse Broadcast Signal Controller", version="3.2.0")
+app = FastAPI(title="PULSEGRID Broadcast Signal & Patchbay Controller", version="4.0.0")
+
+LITT_SEGMENTS = ["red", "yellow", "green", "blue", "white"]
+
+ONAIR85_MODES: Dict[str, Dict[str, Any]] = {
+    "off":             {"label": "Off (Standby)",     "mask": [False, False, False, False]},
+    "steady_on":       {"label": "Steady On",         "mask": [True,  False, False, False]},
+    "flashing":        {"label": "Flashing",          "mask": [False, True,  False, False]},
+    "triple_flash":    {"label": "Triple Flash",      "mask": [True,  True,  False, False]},
+    "fast_flash":      {"label": "Fast Flash",        "mask": [False, False, True,  False]},
+    "triple_strobe":   {"label": "Triple Strobe",     "mask": [True,  False, True,  False]},
+    "half_brightness": {"label": "Half Brightness",   "mask": [False, True,  True,  False]},
+    "quarter_bright":  {"label": "25% Brightness",    "mask": [True,  True,  True,  False]},
+    "pulse":           {"label": "Pulse",             "mask": [False, False, False, True]},
+    "heartbeat":       {"label": "Heartbeat",         "mask": [True,  False, False, True]},
+    "double_pulse":    {"label": "Double Pulse",      "mask": [False, True,  False, True]},
+    "around_world":    {"label": "Around the World",  "mask": [True,  True,  False, True]},
+    "slow_flash":      {"label": "Slow Flash",        "mask": [False, False, True,  True]},
+    "blink":           {"label": "Blink",             "mask": [True,  False, True,  True]},
+    "crazy_flash":     {"label": "Crazy Flash",       "mask": [False, True,  True,  True]},
+    "sos":             {"label": "SOS",               "mask": [True,  True,  True,  True]},
+}
+
 
 # ---------------------------------------------------------------------------
-# Lighthouse Patchbay Evaluation Engine
+# Persistent State Store
+# ---------------------------------------------------------------------------
+class StateStore:
+    def __init__(self) -> None:
+        self.devices: List[Dict[str, Any]] = []
+        self.flows: List[Dict[str, Any]] = []
+        self.patch_views: List[str] = ["All Patches", "Studios", "On-Air Tallies"]
+        self.memory_slots: List[Dict[str, Any]] = []
+        self.timers: List[Dict[str, Any]] = []
+        self.timer_cleanup_days: int = -1
+        self.sched_resources: List[Dict[str, Any]] = []
+        self.sched_templates: List[Dict[str, Any]] = []
+        self.sched_calendars: List[Dict[str, Any]] = []
+        self.syslog: Dict[str, Any] = {"enabled": False, "host": "", "port": 514}
+        self.logs: List[Dict[str, Any]] = []
+        self.load()
+
+    def load(self) -> None:
+        if os.path.exists(STATE_FILE):
+            try:
+                with open(STATE_FILE, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.devices = data.get("devices", [])
+                self.flows = data.get("flows", [])
+                self.patch_views = data.get("patch_views", self.patch_views)
+                self.memory_slots = data.get("memory_slots", [])
+                self.timers = data.get("timers", [])
+                self.timer_cleanup_days = int(data.get("timer_cleanup_days", -1))
+                self.sched_resources = data.get("sched_resources", [])
+                self.sched_templates = data.get("sched_templates", [])
+                self.sched_calendars = data.get("sched_calendars", [])
+                self.syslog = data.get("syslog", self.syslog)
+            except Exception as exc:
+                logger.warning("Failed loading state file: %s", exc)
+
+        if not self.sched_resources:
+            self.sched_resources = [
+                {
+                    "id": "res-airchain-1",
+                    "name": "AirChain1",
+                    "description": "Air chain 1 program source",
+                    "color": "#16a34a",
+                    "start_slot_id": "",
+                    "start_value": "",
+                    "end_slot_id": "",
+                    "end_value": "Automation",
+                },
+                {
+                    "id": "res-airchain-2",
+                    "name": "AirChain2",
+                    "description": "Air chain 2 program source",
+                    "color": "#0284c7",
+                    "start_slot_id": "",
+                    "start_value": "",
+                    "end_slot_id": "",
+                    "end_value": "Automation",
+                },
+            ]
+        if not self.sched_templates:
+            self.sched_templates = [
+                {
+                    "id": "tpl-studio-1",
+                    "name": "Studio1_Live",
+                    "description": "Route Studio 1 to Air",
+                    "color": "#16a34a",
+                    "color_by_resource": True,
+                    "timer_type": "one_time",
+                    "days": [1, 2, 3, 4, 5],
+                    "duration": "02:00:00",
+                    "start_prop_by_res": True,
+                    "start_slot_id": "",
+                    "start_val_by_res": False,
+                    "start_value": "Studio 1",
+                    "end_prop_by_res": True,
+                    "end_slot_id": "",
+                    "end_val_by_res": True,
+                    "end_value": "",
+                },
+                {
+                    "id": "tpl-syndicated",
+                    "name": "Syndicated_Feed",
+                    "description": "Recurring weekday syndicated block",
+                    "color": "#9333ea",
+                    "color_by_resource": False,
+                    "timer_type": "recurring",
+                    "days": [1, 2, 3, 4, 5],
+                    "duration": "01:00:00",
+                    "start_prop_by_res": True,
+                    "start_slot_id": "",
+                    "start_val_by_res": False,
+                    "start_value": "Syndicated",
+                    "end_prop_by_res": True,
+                    "end_slot_id": "",
+                    "end_val_by_res": True,
+                    "end_value": "",
+                },
+            ]
+        if not self.sched_calendars:
+            self.sched_calendars = [
+                {
+                    "id": "cal-airchains",
+                    "name": "AirChains",
+                    "description": "Studio program sources & automated schedules",
+                    "resource_ids": ["res-airchain-1", "res-airchain-2"],
+                    "template_ids": ["tpl-studio-1", "tpl-syndicated"],
+                }
+            ]
+
+    def save(self) -> None:
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "devices": self.devices,
+                        "flows": self.flows,
+                        "patch_views": self.patch_views,
+                        "memory_slots": self.memory_slots,
+                        "timers": self.timers,
+                        "timer_cleanup_days": self.timer_cleanup_days,
+                        "sched_resources": self.sched_resources,
+                        "sched_templates": self.sched_templates,
+                        "sched_calendars": self.sched_calendars,
+                        "syslog": self.syslog,
+                    },
+                    fh,
+                    indent=2,
+                )
+        except Exception as exc:
+            logger.error("Failed saving state: %s", exc)
+
+    def add_log(self, category: str, message: str, level: str = "INFO") -> None:
+        entry = {
+            "ts": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+            "level": level,
+            "category": category,
+            "message": message,
+        }
+        self.logs.append(entry)
+        if len(self.logs) > 300:
+            self.logs = self.logs[-300:]
+
+
+store = StateStore()
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Connection Manager
+# ---------------------------------------------------------------------------
+class ConnectionManager:
+    def __init__(self) -> None:
+        self.active: List[WebSocket] = []
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self.active.append(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        if ws in self.active:
+            self.active.remove(ws)
+
+    async def broadcast(self, payload: Dict[str, Any]) -> None:
+        if not self.active:
+            return
+        text = json.dumps(payload)
+        dead: List[WebSocket] = []
+        for ws in list(self.active):
+            try:
+                await ws.send_text(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(ws)
+
+
+ws_manager = ConnectionManager()
+
+
+# ---------------------------------------------------------------------------
+# Hardware Protocol Managers (Axia LWRP, Livewire Audio, Telos VX)
+# ---------------------------------------------------------------------------
+def parse_logic_port_number(port_str: Any) -> int:
+    m = re.search(r"(\d+)", str(port_str or "1"))
+    return int(m.group(1)) if m else 1
+
+
+class LwrpManager:
+    def __init__(self) -> None:
+        self.gpi_states: Dict[str, Dict[int, Dict[int, bool]]] = {}
+        self.tasks: Dict[str, asyncio.Task] = {}
+
+    def sync_connections(self) -> None:
+        hosts: Dict[str, int] = {}
+        for d in store.devices:
+            if d.get("enable_gpio", True) and d.get("host"):
+                hosts[d["host"]] = int(d.get("port", 93))
+        for f in store.flows:
+            for n in f.get("nodes", []):
+                cfg = n.get("config", {})
+                if n.get("kind") == "input" and cfg.get("source_type") == "gpi" and cfg.get("host"):
+                    hosts.setdefault(cfg["host"], 93)
+
+        for host in list(self.tasks.keys()):
+            if host not in hosts:
+                self.tasks[host].cancel()
+                del self.tasks[host]
+        for host, port in hosts.items():
+            if host not in self.tasks or self.tasks[host].done():
+                self.tasks[host] = asyncio.create_task(self._poll_host(host, port))
+
+    async def _poll_host(self, host: str, port: int) -> None:
+        while True:
+            try:
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.0)
+                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\n")
+                await writer.drain()
+                for d in store.devices:
+                    if d.get("host") == host:
+                        d["connected"] = True
+                await broadcast_full_state()
+                while True:
+                    line_b = await reader.readline()
+                    if not line_b:
+                        break
+                    line = line_b.decode("utf-8", errors="ignore").strip()
+                    if line.startswith("GPI "):
+                        parts = line.split()
+                        if len(parts) >= 3 and parts[1].isdigit():
+                            p_num = int(parts[1])
+                            mask = parts[2]
+                            self.gpi_states.setdefault(host, {})[p_num] = {
+                                idx + 1: (ch.lower() == "l") for idx, ch in enumerate(mask[:5])
+                            }
+                            for d in store.devices:
+                                if d.get("host") == host and parse_logic_port_number(d.get("gpio_port")) == p_num:
+                                    d["gpi_states"] = {str(k): v for k, v in self.gpi_states[host][p_num].items()}
+                            await evaluate_all_flows()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                for d in store.devices:
+                    if d.get("host") == host:
+                        d["connected"] = False
+                await asyncio.sleep(4.0)
+
+    async def push_all_outputs(self) -> None:
+        for d in store.devices:
+            if d.get("enable_gpio", True) and d.get("host"):
+                host = d["host"]
+                port = int(d.get("port", 93))
+                p_num = parse_logic_port_number(d.get("gpio_port", "1"))
+                active_low = bool(d.get("active_low", True))
+                pins = d.get("pin_states", {})
+                chars = []
+                for p in range(1, 6):
+                    on = bool(pins.get(str(p), False))
+                    chars.append(("l" if active_low else "h") if on else ("h" if active_low else "l"))
+                cmd = f"LOGIN\r\nGPO {p_num} {''.join(chars)}\r\n".encode("ascii")
+                try:
+                    _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.5)
+                    writer.write(cmd)
+                    await writer.drain()
+                    writer.close()
+                except Exception:
+                    pass
+
+
+class AudioMonitor:
+    def __init__(self) -> None:
+        self.channel_db: Dict[str, float] = {}
+        self.silent_since: Dict[str, Optional[float]] = {}
+
+    def sync_streams(self) -> None:
+        pass
+
+
+class VxMonitor:
+    def __init__(self) -> None:
+        self.line_states: Dict[str, str] = {}
+
+    def sync_engines(self) -> None:
+        pass
+
+
+lwrp_manager = LwrpManager()
+audio_monitor = AudioMonitor()
+vx_monitor = VxMonitor()
+
+
+# ---------------------------------------------------------------------------
+# Pulsegrid Patchbay & Scheduling Evaluation Engine
 # ---------------------------------------------------------------------------
 delay_last_raw: Dict[str, str] = {}
 delay_output_state: Dict[str, str] = {}
@@ -102,7 +416,6 @@ def format_duration_seconds(total_secs: float, pattern: str = "hh:mm:ss") -> str
 
 
 def apply_memory_slot_action(slot: Dict[str, Any], action: str, incoming_val: str, rising_edge: bool) -> None:
-    # Array propagation: writing to an Array writes to all members
     if slot.get("type") == "array":
         for member in store.memory_slots:
             if member.get("parent_id") == slot.get("id"):
@@ -138,7 +451,6 @@ def apply_memory_slot_action(slot: Dict[str, Any], action: str, incoming_val: st
         recompute_string_builder_slots()
         store.add_log("MEMORY", f"LatchingMemorySlot '{slot['name']}' toggled -> {slot['value']}")
     elif action in ("increment", "decrement", "multiply", "divide", "divide_round", "round", "floor", "ceiling"):
-        import math
         try:
             cur = float(slot.get("value", 0))
         except (ValueError, TypeError):
@@ -312,6 +624,13 @@ def get_start_point_value(node: Dict[str, Any]) -> tuple[str, bool]:
             audio_monitor.silent_since.setdefault(ch, now_ts)
         else:
             audio_monitor.silent_since[ch] = None
+        since = audio_monitor.silent_since.get(ch)
+        is_sil = forced or (since is not None and (now_ts - since) >= delay_s)
+        return ("AudioSilent" if is_sil else "AudioPresent", is_sil)
+
+    return ("True" if forced else "False", forced)
+
+
 def match_translator_rule(from_pat: str, actual: str) -> tuple[bool, str]:
     pat = str(from_pat or "*").strip()
     val = str(actual or "").strip()
@@ -330,6 +649,7 @@ def match_translator_rule(from_pat: str, actual: str) -> tuple[bool, str]:
             return (bool(re.search(rx.group(1), val, re.IGNORECASE)), val)
         except re.error:
             return (False, "")
+
     def norm(s: str) -> str:
         l = s.lower()
         if l in ("low", "l"):
@@ -337,6 +657,7 @@ def match_translator_rule(from_pat: str, actual: str) -> tuple[bool, str]:
         if l in ("high", "h"):
             return "high"
         return l
+
     return (norm(pat) == norm(val), val)
 
 
@@ -352,9 +673,11 @@ def resolve_translator_to(to_pat: str, matched_str: str) -> str:
 def eval_boolean_statement(expr: str, inc_bools: List[bool]) -> bool:
     try:
         parsed = str(expr or "IN1").upper()
+
         def repl(m: re.Match) -> str:
             idx = int(m.group(1)) - 1
             return "True" if (0 <= idx < len(inc_bools) and inc_bools[idx]) else "False"
+
         parsed = re.sub(r"\bIN(\d+)\b", repl, parsed)
         parsed = re.sub(r"\bAND\b", " and ", parsed)
         parsed = re.sub(r"\bOR\b", " or ", parsed)
@@ -403,7 +726,8 @@ async def evaluate_all_flows() -> None:
                     continue
 
                 inc_ids = [
-                    w["from"] for w in wires
+                    w["from"]
+                    for w in wires
                     if w.get("to") == n["id"] and w.get("from") in node_map and node_map[w["from"]].get("enabled", True)
                 ]
                 inc_bools = [states[i] for i in inc_ids]
@@ -464,6 +788,7 @@ async def evaluate_all_flows() -> None:
                                     await asyncio.sleep(0.12)
                                     delay_output_state[node_id] = clear_val
                                     await evaluate_all_flows()
+
                                 delay_tasks[nid] = asyncio.create_task(_clear_bypass())
                         elif reset_on_change or nid not in delay_tasks or delay_tasks[nid].done():
                             if nid in delay_tasks:
@@ -472,7 +797,9 @@ async def evaluate_all_flows() -> None:
 
                             async def _fire_delay(node_id: str = nid, start_v: str = captured) -> None:
                                 await asyncio.sleep(max(0, wait_ms) / 1000.0)
-                                delay_output_state[node_id] = delay_last_raw.get(node_id, start_v) if out_mode == "end" else start_v
+                                delay_output_state[node_id] = (
+                                    delay_last_raw.get(node_id, start_v) if out_mode == "end" else start_v
+                                )
                                 await evaluate_all_flows()
                                 if clear_after:
                                     await asyncio.sleep(0.12)
@@ -528,7 +855,6 @@ async def evaluate_all_flows() -> None:
                         states[n["id"]] = res
                         values[n["id"]] = "True" if res else "False"
 
-        # Apply End Points
         for n in nodes:
             if n.get("kind") != "output" or not n.get("enabled", True):
                 continue
@@ -610,24 +936,29 @@ async def evaluate_all_flows() -> None:
 
 
 async def broadcast_full_state() -> None:
-    await ws_manager.broadcast({
-        "type": "state",
-        "devices": store.devices,
-        "flows": store.flows,
-        "patch_views": store.patch_views,
-        "memory_slots": store.memory_slots,
-        "timers": store.timers,
-        "syslog": store.syslog,
-        "logs": store.logs[-100:],
-    })
+    await ws_manager.broadcast(
+        {
+            "type": "state",
+            "devices": store.devices,
+            "flows": store.flows,
+            "patch_views": store.patch_views,
+            "memory_slots": store.memory_slots,
+            "timers": store.timers,
+            "timer_cleanup_days": store.timer_cleanup_days,
+            "sched_resources": store.sched_resources,
+            "sched_templates": store.sched_templates,
+            "sched_calendars": store.sched_calendars,
+            "syslog": store.syslog,
+            "logs": store.logs[-100:],
+        }
+    )
 
 
 async def scheduler_background_loop() -> None:
-    """Evaluates Day-of-Week & Date/Time timer schedules every second."""
     while True:
         try:
             now = datetime.now()
-            dow = int(now.strftime("%w"))  # 0=Sun .. 6=Sat
+            dow = int(now.strftime("%w"))
             hhmmss = now.strftime("%H:%M:%S")
             changed = False
 
@@ -635,12 +966,12 @@ async def scheduler_background_loop() -> None:
                 if not tmr.get("enabled", True) or tmr.get("timer_type") == "interval":
                     continue
                 next_elapsed = False
-                if tmr.get("timer_type") == "day_of_week":
+                if tmr.get("timer_type") in ("day_of_week", "recurring_resource"):
                     days = [int(d) for d in tmr.get("days", [])]
                     st = str(tmr.get("start_time", "00:00:00"))
                     et = str(tmr.get("end_time", "23:59:59"))
                     next_elapsed = (dow in days) and (st <= hhmmss < et)
-                elif tmr.get("timer_type") == "date_time":
+                elif tmr.get("timer_type") in ("date_time", "resource_event"):
                     st_str = str(tmr.get("start_dt", "")).strip()
                     et_str = str(tmr.get("end_dt", "")).strip()
                     if st_str and et_str:
@@ -656,13 +987,11 @@ async def scheduler_background_loop() -> None:
                     tmr["elapsed_end"] = not next_elapsed
                     if next_elapsed:
                         tmr["last_raise"] = now.strftime("%Y-%m-%dT%H:%M:%S")
-                        # Direct Timer Start Property action
                         if tmr.get("start_slot_id"):
                             s_obj = next((m for m in store.memory_slots if m.get("id") == tmr["start_slot_id"]), None)
                             if s_obj:
                                 apply_memory_slot_action(s_obj, "set_value", str(tmr.get("start_value", "")), True)
                     else:
-                        # Direct Timer End Property action
                         if tmr.get("end_slot_id"):
                             e_obj = next((m for m in store.memory_slots if m.get("id") == tmr["end_slot_id"]), None)
                             if e_obj:
@@ -670,13 +999,12 @@ async def scheduler_background_loop() -> None:
                     changed = True
                     store.add_log("TIMER", f"Schedule '{tmr['name']}' -> {'ACTIVE WINDOW' if next_elapsed else 'ENDED'}")
 
-            # Cleanup Options for completed Date/Time events
             if store.timer_cleanup_days >= 0:
                 cutoff = now - timedelta(days=store.timer_cleanup_days)
                 before_len = len(store.timers)
                 kept = []
                 for tmr in store.timers:
-                    if tmr.get("timer_type") == "date_time" and tmr.get("end_dt"):
+                    if tmr.get("timer_type") in ("date_time", "resource_event") and tmr.get("end_dt"):
                         try:
                             if datetime.fromisoformat(tmr["end_dt"]) < cutoff:
                                 continue
@@ -697,7 +1025,7 @@ async def scheduler_background_loop() -> None:
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    store.add_log("SYSTEM", "Lighthouse Broadcast Controller started")
+    store.add_log("SYSTEM", "PULSEGRID Broadcast Telemetry & Patchbay Controller started")
     lwrp_manager.sync_connections()
     audio_monitor.sync_streams()
     vx_monitor.sync_engines()
@@ -753,6 +1081,7 @@ class MemorySlotPayload(BaseModel):
 
 class TimerPayload(BaseModel):
     name: str
+    description: str = ""
     timer_type: str = "day_of_week"
     days: List[int] = [1, 2, 3, 4, 5]
     start_time: str = "09:00:00"
@@ -767,7 +1096,45 @@ class TimerPayload(BaseModel):
     start_value: str = ""
     end_slot_id: Optional[str] = None
     end_value: str = ""
+    color: str = "#0284c7"
+    resource_id: Optional[str] = None
+    template_id: Optional[str] = None
     enabled: bool = True
+
+
+class ResourcePayload(BaseModel):
+    name: str
+    description: str = ""
+    color: str = "#0284c7"
+    start_slot_id: str = ""
+    start_value: str = ""
+    end_slot_id: str = ""
+    end_value: str = ""
+
+
+class TemplatePayload(BaseModel):
+    name: str
+    description: str = ""
+    color: str = "#16a34a"
+    color_by_resource: bool = True
+    timer_type: str = "one_time"
+    days: List[int] = [1, 2, 3, 4, 5]
+    duration: str = "01:00:00"
+    start_prop_by_res: bool = True
+    start_slot_id: str = ""
+    start_val_by_res: bool = False
+    start_value: str = ""
+    end_prop_by_res: bool = True
+    end_slot_id: str = ""
+    end_val_by_res: bool = True
+    end_value: str = ""
+
+
+class CalendarPayload(BaseModel):
+    name: str
+    description: str = ""
+    resource_ids: List[str] = []
+    template_ids: List[str] = []
 
 
 class SyslogPayload(BaseModel):
@@ -786,6 +1153,9 @@ async def api_get_state() -> Dict[str, Any]:
         "memory_slots": store.memory_slots,
         "timers": store.timers,
         "timer_cleanup_days": store.timer_cleanup_days,
+        "sched_resources": store.sched_resources,
+        "sched_templates": store.sched_templates,
+        "sched_calendars": store.sched_calendars,
         "syslog": store.syslog,
         "logs": store.logs[-150:],
     }
@@ -926,6 +1296,15 @@ async def api_set_timer_cleanup(body: Dict[str, Any]) -> Dict[str, Any]:
     store.save()
     await broadcast_full_state()
     return {"timer_cleanup_days": store.timer_cleanup_days}
+
+
+@app.post("/api/timers")
+async def api_create_timer(body: TimerPayload) -> Dict[str, Any]:
+    tmr = {"id": f"tmr-{uuid.uuid4().hex[:6]}", **body.model_dump(), "elapsed": False, "elapsed_end": False}
+    store.timers.append(tmr)
+    if tmr["timer_type"] == "interval" and tmr["enabled"]:
+        start_interval_timer(tmr)
+    store.save()
     store.add_log("TIMER", f"Created {tmr['timer_type']} timer '{tmr['name']}'")
     await evaluate_all_flows()
     return tmr
@@ -954,6 +1333,69 @@ async def api_delete_timer(timer_id: str) -> Dict[str, Any]:
     return {"ok": True}
 
 
+# Scheduling Resources, Templates, and Calendars Endpoints
+@app.post("/api/sched/resources")
+async def api_create_resource(body: ResourcePayload) -> Dict[str, Any]:
+    res_obj = {"id": f"res-{uuid.uuid4().hex[:6]}", **body.model_dump()}
+    store.sched_resources.append(res_obj)
+    store.save()
+    await broadcast_full_state()
+    return res_obj
+
+
+@app.delete("/api/sched/resources/{res_id}")
+async def api_delete_resource(res_id: str) -> Dict[str, Any]:
+    store.sched_resources = [r for r in store.sched_resources if r["id"] != res_id]
+    store.save()
+    await broadcast_full_state()
+    return {"ok": True}
+
+
+@app.post("/api/sched/templates")
+async def api_create_template(body: TemplatePayload) -> Dict[str, Any]:
+    tpl_obj = {"id": f"tpl-{uuid.uuid4().hex[:6]}", **body.model_dump()}
+    store.sched_templates.append(tpl_obj)
+    store.save()
+    await broadcast_full_state()
+    return tpl_obj
+
+
+@app.put("/api/sched/templates/{tpl_id}")
+async def api_update_template(tpl_id: str, body: TemplatePayload) -> Dict[str, Any]:
+    tpl_obj = next((t for t in store.sched_templates if t["id"] == tpl_id), None)
+    if not tpl_obj:
+        raise HTTPException(status_code=404, detail="Template not found")
+    tpl_obj.update(body.model_dump())
+    store.save()
+    await broadcast_full_state()
+    return tpl_obj
+
+
+@app.delete("/api/sched/templates/{tpl_id}")
+async def api_delete_template(tpl_id: str) -> Dict[str, Any]:
+    store.sched_templates = [t for t in store.sched_templates if t["id"] != tpl_id]
+    store.save()
+    await broadcast_full_state()
+    return {"ok": True}
+
+
+@app.post("/api/sched/calendars")
+async def api_create_calendar(body: CalendarPayload) -> Dict[str, Any]:
+    cal_obj = {"id": f"cal-{uuid.uuid4().hex[:6]}", **body.model_dump()}
+    store.sched_calendars.append(cal_obj)
+    store.save()
+    await broadcast_full_state()
+    return cal_obj
+
+
+@app.delete("/api/sched/calendars/{cal_id}")
+async def api_delete_calendar(cal_id: str) -> Dict[str, Any]:
+    store.sched_calendars = [c for c in store.sched_calendars if c["id"] != cal_id]
+    store.save()
+    await broadcast_full_state()
+    return {"ok": True}
+
+
 @app.post("/api/sim-input/{node_id}")
 async def api_toggle_sim_input(node_id: str) -> Dict[str, Any]:
     sim_inputs[node_id] = not sim_inputs.get(node_id, False)
@@ -972,7 +1414,7 @@ async def api_save_syslog(body: SyslogPayload) -> Dict[str, Any]:
 
 @app.post("/api/syslog/test")
 async def api_test_syslog() -> Dict[str, Any]:
-    store.add_log("SYSLOG", "Test syslog packet dispatched from Lighthouse")
+    store.add_log("SYSLOG", "Test syslog packet dispatched from PULSEGRID")
     await broadcast_full_state()
     return {"ok": True}
 
@@ -994,16 +1436,24 @@ async def api_clear_logs() -> Dict[str, Any]:
 async def websocket_endpoint(ws: WebSocket) -> None:
     await ws_manager.connect(ws)
     try:
-        await ws.send_text(json.dumps({
-            "type": "state",
-            "devices": store.devices,
-            "flows": store.flows,
-            "patch_views": store.patch_views,
-            "memory_slots": store.memory_slots,
-            "timers": store.timers,
-            "syslog": store.syslog,
-            "logs": store.logs[-100:],
-        }))
+        await ws.send_text(
+            json.dumps(
+                {
+                    "type": "state",
+                    "devices": store.devices,
+                    "flows": store.flows,
+                    "patch_views": store.patch_views,
+                    "memory_slots": store.memory_slots,
+                    "timers": store.timers,
+                    "timer_cleanup_days": store.timer_cleanup_days,
+                    "sched_resources": store.sched_resources,
+                    "sched_templates": store.sched_templates,
+                    "sched_calendars": store.sched_calendars,
+                    "syslog": store.syslog,
+                    "logs": store.logs[-100:],
+                }
+            )
+        )
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
@@ -1011,15 +1461,15 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Embedded Web UI (Lighthouse Signal Monitor, Patchbay, Devices & Logs)
+# Embedded Web UI (PULSEGRID Signal Monitor, Patchbay, Scheduling, Devices & Logs)
 # ---------------------------------------------------------------------------
 HTML_UI = r"""<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LIGHTHOUSE — Axia LWRP, Telos VX &amp; On-Air Controller</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2309090b' stroke='%2327272a'/%3E%3Crect x='11.5' y='3.5' width='9' height='2' rx='1' fill='%23a1a1aa'/%3E%3Crect x='11.5' y='6' width='9' height='3.4' rx='0.6' fill='%23ef4444'/%3E%3Crect x='11.5' y='10' width='9' height='3.4' rx='0.6' fill='%23eab308'/%3E%3Crect x='11.5' y='14' width='9' height='3.4' rx='0.6' fill='%2322c55e'/%3E%3Crect x='11.5' y='18' width='9' height='3.4' rx='0.6' fill='%233b82f6'/%3E%3Crect x='11.5' y='22' width='9' height='6.5' rx='1' fill='%2371717a'/%3E%3C/svg%3E" />
+  <title>PULSEGRID — Broadcast Telemetry, Patchbay &amp; Scheduling Controller</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2309090b' stroke='%2327272a' stroke-width='1.5'/%3E%3Cg fill='%23a1a1aa'%3E%3Ccircle cx='13' cy='4.5' r='1.1'/%3E%3Ccircle cx='16' cy='4.5' r='1.1'/%3E%3Ccircle cx='19' cy='4.5' r='1.1'/%3E%3C/g%3E%3Cg fill='%23ef4444'%3E%3Ccircle cx='13' cy='8' r='1.2'/%3E%3Ccircle cx='16' cy='8' r='1.2'/%3E%3Ccircle cx='19' cy='8' r='1.2'/%3E%3C/g%3E%3Cg fill='%23eab308'%3E%3Ccircle cx='13' cy='11.5' r='1.2'/%3E%3Ccircle cx='16' cy='11.5' r='1.2'/%3E%3Ccircle cx='19' cy='11.5' r='1.2'/%3E%3C/g%3E%3Cg fill='%2322c55e'%3E%3Ccircle cx='13' cy='15' r='1.2'/%3E%3Ccircle cx='16' cy='15' r='1.2'/%3E%3Ccircle cx='19' cy='15' r='1.2'/%3E%3C/g%3E%3Cg fill='%233b82f6'%3E%3Ccircle cx='13' cy='18.5' r='1.2'/%3E%3Ccircle cx='16' cy='18.5' r='1.2'/%3E%3Ccircle cx='19' cy='18.5' r='1.2'/%3E%3C/g%3E%3Cg fill='%2371717a'%3E%3Ccircle cx='13' cy='22.5' r='1.1'/%3E%3Ccircle cx='16' cy='22.5' r='1.1'/%3E%3Ccircle cx='19' cy='22.5' r='1.1'/%3E%3Ccircle cx='13' cy='25.5' r='1.1'/%3E%3Ccircle cx='16' cy='25.5' r='1.1'/%3E%3Ccircle cx='19' cy='25.5' r='1.1'/%3E%3Ccircle cx='11' cy='28.2' r='1.1'/%3E%3Ccircle cx='14.3' cy='28.2' r='1.1'/%3E%3Ccircle cx='17.7' cy='28.2' r='1.1'/%3E%3Ccircle cx='21' cy='28.2' r='1.1'/%3E%3C/g%3E%3C/svg%3E" />
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -1059,22 +1509,27 @@ HTML_UI = r"""<!DOCTYPE html>
   <header class="border-b border-zinc-800 bg-zinc-950/90 backdrop-blur sticky top-0 z-30">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
       <div class="flex items-center gap-3">
-        <div class="w-9 h-9 rounded-lg bg-zinc-900 border border-zinc-700/80 flex items-center justify-center shadow-inner">
+        <div class="w-9 h-9 rounded-lg bg-zinc-900 border border-emerald-500/40 flex items-center justify-center shadow-[0_0_15px_rgba(16,185,129,0.18)]">
+          <!-- Dot-Matrix Stack Light Emblem -->
           <svg class="w-6 h-6" viewBox="0 0 32 32" fill="none">
-            <rect x="11" y="3" width="10" height="2" rx="1" fill="#a1a1aa"/>
-            <rect x="11" y="5.7" width="10" height="3.3" rx="0.6" fill="#ef4444"/>
-            <rect x="11" y="9.7" width="10" height="3.3" rx="0.6" fill="#eab308"/>
-            <rect x="11" y="13.7" width="10" height="3.3" rx="0.6" fill="#22c55e"/>
-            <rect x="11" y="17.7" width="10" height="3.3" rx="0.6" fill="#3b82f6"/>
-            <rect x="11" y="21.8" width="10" height="7" rx="1" fill="#71717a"/>
+            <g fill="#a1a1aa"><circle cx="12.5" cy="4" r="1.1"/><circle cx="16" cy="4" r="1.1"/><circle cx="19.5" cy="4" r="1.1"/></g>
+            <g fill="#ef4444"><circle cx="12.5" cy="7.5" r="1.25"/><circle cx="16" cy="7.5" r="1.25"/><circle cx="19.5" cy="7.5" r="1.25"/></g>
+            <g fill="#eab308"><circle cx="12.5" cy="11" r="1.25"/><circle cx="16" cy="11" r="1.25"/><circle cx="19.5" cy="11" r="1.25"/></g>
+            <g fill="#22c55e"><circle cx="12.5" cy="14.5" r="1.25"/><circle cx="16" cy="14.5" r="1.25"/><circle cx="19.5" cy="14.5" r="1.25"/></g>
+            <g fill="#3b82f6"><circle cx="12.5" cy="18" r="1.25"/><circle cx="16" cy="18" r="1.25"/><circle cx="19.5" cy="18" r="1.25"/></g>
+            <g fill="#71717a">
+              <circle cx="12.5" cy="22" r="1.1"/><circle cx="16" cy="22" r="1.1"/><circle cx="19.5" cy="22" r="1.1"/>
+              <circle cx="12.5" cy="25" r="1.1"/><circle cx="16" cy="25" r="1.1"/><circle cx="19.5" cy="25" r="1.1"/>
+              <circle cx="10.5" cy="28" r="1.1"/><circle cx="14.2" cy="28" r="1.1"/><circle cx="17.8" cy="28" r="1.1"/><circle cx="21.5" cy="28" r="1.1"/>
+            </g>
           </svg>
         </div>
         <div>
           <div class="flex items-center gap-2">
-            <h1 class="font-mono-tech font-extrabold text-lg tracking-wider text-zinc-100">LIGHTHOUSE</h1>
+            <h1 class="font-mono-tech font-extrabold text-lg tracking-widest text-zinc-100">PULSE<span class="text-emerald-400">GRID</span></h1>
             <div id="header-live-stats" class="flex items-center gap-2 text-[10px] font-mono-tech uppercase px-2.5 py-0.5 rounded bg-zinc-900 text-zinc-300 border border-zinc-700/80"></div>
           </div>
-          <p class="text-[11px] text-zinc-400 hidden sm:block">Yellowtec Litt &amp; Studio On-Air Light Controller</p>
+          <p class="text-[11px] text-zinc-400 hidden sm:block">Broadcast Telemetry, Patchbay &amp; Studio Signal Matrix</p>
         </div>
       </div>
 
@@ -1107,13 +1562,13 @@ HTML_UI = r"""<!DOCTYPE html>
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-zinc-800">
           <div>
             <div class="flex items-center gap-2.5">
-              <h2 class="font-mono-tech font-bold text-sm text-zinc-100 uppercase tracking-wider">PATCHBAY</h2>
+              <h2 class="font-mono-tech font-bold text-sm text-zinc-100 uppercase tracking-wider">PULSEGRID PATCHBAY</h2>
               <span class="text-[10px] font-mono-tech font-bold px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/80 text-emerald-300">EVENT ENGINE: ACTIVE</span>
             </div>
-            <p class="text-xs text-zinc-400 mt-0.5">Property-driven broadcast patchbay with Start Points, List Translators, Combiners, Memory Slots, Timers, and End Points.</p>
+            <p class="text-xs text-zinc-400 mt-0.5">Property-driven broadcast patchbay with Start Points, List Translators, Combiners, Memory Slots, Timers &amp; Calendar Scheduling, and End Points.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2 shrink-0">
-            <button onclick="openTimersModal()" class="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-cyan-300 font-mono-tech font-bold text-xs uppercase">TIMERS</button>
+            <button onclick="openTimersModal('timers')" class="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-cyan-300 font-mono-tech font-bold text-xs uppercase">TIMERS &amp; SCHEDULE</button>
             <button onclick="openMemorySlotsModal()" class="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-amber-300 font-mono-tech font-bold text-xs uppercase">MEMORY SLOTS</button>
             <button onclick="openFlowEditor(null)" class="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-mono-tech font-extrabold text-xs uppercase">+ NEW PATCH</button>
           </div>
@@ -1456,7 +1911,7 @@ HTML_UI = r"""<!DOCTYPE html>
   <div id="memory-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-2xl w-full p-5 shadow-2xl space-y-4 font-mono-tech text-xs max-h-[90vh] overflow-y-auto">
       <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
-        <h3 class="font-extrabold text-sm text-zinc-100 uppercase">LIGHTHOUSE MEMORY SLOTS</h3>
+        <h3 class="font-extrabold text-sm text-zinc-100 uppercase">PULSEGRID MEMORY SLOTS</h3>
         <button onclick="closeMemorySlotsModal()" class="text-zinc-400 hover:text-white text-sm px-2">&times;</button>
       </div>
       <form onsubmit="createMemorySlot(event)" class="bg-zinc-950 border border-zinc-800 p-3 rounded-lg space-y-2.5">
@@ -1494,47 +1949,131 @@ HTML_UI = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TIMERS MODAL -->
+  <!-- TIMERS & SCHEDULING MODAL (TIMERS | RESOURCES | TEMPLATES | CALENDARS) -->
   <div id="timers-modal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-2xl w-full p-5 shadow-2xl space-y-4 font-mono-tech text-xs max-h-[90vh] overflow-y-auto">
-      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
-        <h3 class="font-extrabold text-sm text-zinc-100 uppercase">TIMERS &amp; SYNDICATED SCHEDULER</h3>
+    <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-5xl w-full p-5 shadow-2xl space-y-4 font-mono-tech text-xs max-h-[92vh] overflow-y-auto">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+        <div class="flex items-center gap-3">
+          <h3 class="font-extrabold text-sm text-zinc-100 uppercase">TIMERS &amp; SCHEDULING</h3>
+          <div class="flex items-center gap-1 bg-zinc-950 p-1 rounded border border-zinc-800">
+            <button id="sched-subtab-timers" onclick="switchSchedSubtab('timers')" class="px-2.5 py-1 rounded text-[10px] font-bold bg-cyan-500 text-zinc-950">TIMERS</button>
+            <button id="sched-subtab-resources" onclick="switchSchedSubtab('resources')" class="px-2.5 py-1 rounded text-[10px] font-bold text-zinc-300">RESOURCES</button>
+            <button id="sched-subtab-templates" onclick="switchSchedSubtab('templates')" class="px-2.5 py-1 rounded text-[10px] font-bold text-zinc-300">TEMPLATES</button>
+            <button id="sched-subtab-calendars" onclick="switchSchedSubtab('calendars')" class="px-2.5 py-1 rounded text-[10px] font-bold text-zinc-300">CALENDARS</button>
+          </div>
+        </div>
         <button onclick="closeTimersModal()" class="text-zinc-400 hover:text-white text-sm px-2">&times;</button>
       </div>
-      <form onsubmit="createTimer(event)" class="bg-zinc-950 border border-zinc-800 p-3 rounded-lg space-y-2.5">
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TIMER TYPE</label><select id="new-timer-type" onchange="toggleTimerFormFields()" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-cyan-300 font-bold"><option value="day_of_week">Day of Week</option><option value="interval">Interval (ms)</option><option value="date_time">Date / Time</option></select></div>
-          <div class="sm:col-span-2"><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TIMER NAME</label><input id="new-timer-name" type="text" required placeholder="Syndicated_Show_Block" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
-        </div>
-        <div id="timer-dow-fields" class="space-y-2">
-          <div class="flex flex-wrap gap-2">
-            <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="1" checked class="accent-cyan-500" /> Mon</label>
-            <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="2" checked class="accent-cyan-500" /> Tue</label>
-            <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="3" checked class="accent-cyan-500" /> Wed</label>
-            <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="4" checked class="accent-cyan-500" /> Thu</label>
-            <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="5" checked class="accent-cyan-500" /> Fri</label>
-            <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="6" class="accent-cyan-500" /> Sat</label>
-            <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="0" class="accent-cyan-500" /> Sun</label>
+
+      <!-- SUBTAB 1: TIMERS -->
+      <div id="sched-pane-timers" class="space-y-3">
+        <form onsubmit="createTimer(event)" class="bg-zinc-950 border border-zinc-800 p-3 rounded-lg space-y-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TIMER TYPE</label><select id="new-timer-type" onchange="toggleTimerFormFields()" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-cyan-300 font-bold"><option value="day_of_week">Day of Week</option><option value="interval">Interval (ms)</option><option value="date_time">Date / Time</option></select></div>
+            <div class="sm:col-span-2"><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TIMER NAME</label><input id="new-timer-name" type="text" required placeholder="Syndicated_Show_Block" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
           </div>
-          <div class="grid grid-cols-2 gap-2">
-            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">START TIME</label><input id="new-timer-start-time" type="time" step="1" value="09:00:00" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
-            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">END TIME</label><input id="new-timer-end-time" type="time" step="1" value="12:00:00" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+          <div id="timer-dow-fields" class="space-y-2">
+            <div class="flex flex-wrap gap-2">
+              <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="1" checked class="accent-cyan-500" /> Mon</label>
+              <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="2" checked class="accent-cyan-500" /> Tue</label>
+              <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="3" checked class="accent-cyan-500" /> Wed</label>
+              <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="4" checked class="accent-cyan-500" /> Thu</label>
+              <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="5" checked class="accent-cyan-500" /> Fri</label>
+              <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="6" class="accent-cyan-500" /> Sat</label>
+              <label class="flex items-center gap-1 bg-black border border-zinc-700 px-2 py-1 rounded"><input type="checkbox" name="timer-dow" value="0" class="accent-cyan-500" /> Sun</label>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">START TIME</label><input id="new-timer-start-time" type="time" step="1" value="09:00:00" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+              <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">END TIME</label><input id="new-timer-end-time" type="time" step="1" value="12:00:00" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+            </div>
+          </div>
+          <div id="timer-interval-fields" class="hidden grid grid-cols-2 gap-2">
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">INTERVAL (MS)</label><input id="new-timer-ms" type="number" value="5000" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+            <div class="flex items-center pt-4"><label class="flex items-center gap-2 text-[11px] text-zinc-200"><input id="new-timer-autoreset" type="checkbox" class="accent-cyan-500 w-4 h-4" /> Autoreset</label></div>
+          </div>
+          <div id="timer-datetime-fields" class="hidden grid grid-cols-2 gap-2">
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">START DATE/TIME</label><input id="new-timer-start-dt" type="datetime-local" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">END DATE/TIME</label><input id="new-timer-end-dt" type="datetime-local" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+          </div>
+          <div class="flex items-center justify-between pt-1">
+            <label class="flex items-center gap-2 text-[11px] text-zinc-300"><input id="new-timer-enabled" type="checkbox" checked class="accent-cyan-500 w-4 h-4" /> Enabled</label>
+            <button type="submit" class="px-3.5 py-1.5 rounded bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-extrabold uppercase">+ ADD TIMER</button>
+          </div>
+        </form>
+        <div id="timers-list" class="space-y-2 max-h-60 overflow-y-auto"></div>
+      </div>
+
+      <!-- SUBTAB 2: RESOURCES -->
+      <div id="sched-pane-resources" class="hidden space-y-3">
+        <form onsubmit="createSchedResource(event)" class="bg-zinc-950 border border-zinc-800 p-3 rounded-lg space-y-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">RESOURCE NAME</label><input id="res-name" type="text" required placeholder="AirChain1" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+            <div class="sm:col-span-2"><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">DESCRIPTION</label><input id="res-desc" type="text" placeholder="Air chain 1 program source" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">COLOR</label><input id="res-color" type="color" value="#16a34a" class="w-full h-8 bg-black border border-zinc-700 px-1 py-0.5" /></div>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">START PROPERTY</label><select id="res-start-slot" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-amber-300"></select></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">START VALUE</label><input id="res-start-val" type="text" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" /></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">END PROPERTY</label><select id="res-end-slot" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-amber-300"></select></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">END VALUE</label><input id="res-end-val" type="text" value="Automation" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" /></div>
+          </div>
+          <div class="flex justify-end"><button type="submit" class="px-3.5 py-1.5 rounded bg-emerald-500 text-zinc-950 font-extrabold uppercase">+ ADD RESOURCE</button></div>
+        </form>
+        <div id="sched-resources-list" class="space-y-2 max-h-60 overflow-y-auto"></div>
+      </div>
+
+      <!-- SUBTAB 3: TEMPLATES -->
+      <div id="sched-pane-templates" class="hidden space-y-3">
+        <form onsubmit="saveSchedTemplate(event)" class="bg-zinc-950 border border-zinc-800 p-3 rounded-lg space-y-2.5">
+          <input type="hidden" id="tpl-edit-id" value="" />
+          <div class="flex items-center justify-between">
+            <span id="tpl-form-heading" class="text-[10px] font-bold text-purple-300 uppercase">CREATE EVENT TEMPLATE</span>
+            <button type="button" id="tpl-cancel-edit-btn" onclick="resetSchedTemplateForm()" class="hidden text-[10px] text-zinc-400 hover:text-white underline">Cancel Edit</button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TEMPLATE NAME</label><input id="tpl-name" type="text" required placeholder="Studio1_Live" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TYPE</label><select id="tpl-type" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-cyan-300"><option value="one_time">One Time</option><option value="recurring">Recurring</option></select></div>
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">DURATION (HH:MM:SS)</label><input id="tpl-duration" type="text" value="02:00:00" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
+            <div class="flex items-end gap-2"><input id="tpl-color" type="color" value="#16a34a" class="h-8 w-12 bg-black border border-zinc-700" /><label class="flex items-center gap-1 text-[10px] text-zinc-300 pb-1.5" title="Inherit block color from whichever Resource column this template is dropped onto"><input id="tpl-color-by-res" type="checkbox" checked class="accent-cyan-500" /> By Resource</label></div>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="When checked, inherits Start Property from the target Resource"><span>START PROP</span><span><input id="tpl-sp-res" type="checkbox" checked /> By Res</span></label><select id="tpl-start-slot" class="w-full bg-black border border-zinc-700 px-2 py-1 text-amber-300"></select></div>
+            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="Value written to Start Property when the event starts"><span>START VAL</span><span><input id="tpl-sv-res" type="checkbox" /> By Res</span></label><input id="tpl-start-val" type="text" value="Studio 1" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100" /></div>
+            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="When checked, inherits End Property from the target Resource"><span>END PROP</span><span><input id="tpl-ep-res" type="checkbox" checked /> By Res</span></label><select id="tpl-end-slot" class="w-full bg-black border border-zinc-700 px-2 py-1 text-amber-300"></select></div>
+            <div><label class="flex items-center justify-between text-[9px] text-zinc-400 mb-1" title="Value written to End Property when the event ends (e.g. Automation or Off)"><span>END VAL (AT END)</span><span><input id="tpl-ev-res" type="checkbox" checked /> By Res</span></label><input id="tpl-end-val" type="text" placeholder="e.g. Automation" class="w-full bg-black border border-zinc-700 px-2 py-1 text-zinc-100" /></div>
+          </div>
+          <div class="flex justify-end"><button type="submit" id="tpl-submit-btn" class="px-3.5 py-1.5 rounded bg-purple-500 text-zinc-950 font-extrabold uppercase">+ ADD TEMPLATE</button></div>
+        </form>
+        <div id="sched-templates-list" class="space-y-2 max-h-60 overflow-y-auto"></div>
+      </div>
+
+      <!-- SUBTAB 4: CALENDARS -->
+      <div id="sched-pane-calendars" class="hidden space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 p-2.5 rounded-lg">
+          <div class="flex items-center gap-2">
+            <span class="text-[10px] font-bold text-zinc-400">CALENDAR:</span>
+            <select id="active-calendar-select" onchange="renderCalendarWorkspace()" class="bg-black border border-zinc-700 px-2.5 py-1 text-cyan-300 font-bold"></select>
+            <button onclick="prevCalendarDate()" class="px-2 py-1 bg-zinc-800 rounded">&lt;</button>
+            <button onclick="resetCalendarToday()" class="px-2.5 py-1 bg-zinc-800 rounded text-[10px]">TODAY</button>
+            <button onclick="nextCalendarDate()" class="px-2 py-1 bg-zinc-800 rounded">&gt;</button>
+            <span id="cal-current-date-label" class="font-bold text-amber-300 ml-1"></span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button onclick="setCalendarViewMode('day')" id="cal-mode-day" class="px-2.5 py-1 rounded bg-cyan-500 text-zinc-950 font-bold text-[10px]">DAY</button>
+            <button onclick="setCalendarViewMode('week')" id="cal-mode-week" class="px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 font-bold text-[10px]">WEEK</button>
+            <button onclick="setCalendarViewMode('list')" id="cal-mode-list" class="px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 font-bold text-[10px]">LIST</button>
+            <button onclick="applyPendingCalendarEvents()" class="ml-2 px-3 py-1 rounded bg-emerald-500 text-zinc-950 font-extrabold text-[10px]">APPLY CHANGES</button>
           </div>
         </div>
-        <div id="timer-interval-fields" class="hidden grid grid-cols-2 gap-2">
-          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">INTERVAL (MS)</label><input id="new-timer-ms" type="number" value="5000" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
-          <div class="flex items-center pt-4"><label class="flex items-center gap-2 text-[11px] text-zinc-200"><input id="new-timer-autoreset" type="checkbox" class="accent-cyan-500 w-4 h-4" /> Autoreset</label></div>
+        <div class="flex flex-col sm:flex-row gap-3">
+          <div class="w-full sm:w-44 shrink-0 bg-zinc-950 border border-zinc-800 p-2.5 rounded-lg space-y-2">
+            <div class="text-[10px] font-bold text-zinc-400 uppercase">DRAG TEMPLATES</div>
+            <div id="cal-templates-sidebar" class="space-y-1.5"></div>
+          </div>
+          <div id="cal-grid-container" class="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg overflow-auto max-h-96"></div>
         </div>
-        <div id="timer-datetime-fields" class="hidden grid grid-cols-2 gap-2">
-          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">START DATE/TIME</label><input id="new-timer-start-dt" type="datetime-local" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
-          <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">END DATE/TIME</label><input id="new-timer-end-dt" type="datetime-local" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100" /></div>
-        </div>
-        <div class="flex items-center justify-between pt-1">
-          <label class="flex items-center gap-2 text-[11px] text-zinc-300"><input id="new-timer-enabled" type="checkbox" checked class="accent-cyan-500 w-4 h-4" /> Enabled</label>
-          <button type="submit" class="px-3.5 py-1.5 rounded bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-extrabold uppercase">+ ADD TIMER</button>
-        </div>
-      </form>
-      <div id="timers-list" class="space-y-2 max-h-64 overflow-y-auto"></div>
+      </div>
+
       <div class="flex justify-end pt-2 border-t border-zinc-800"><button type="button" onclick="closeTimersModal()" class="px-4 py-1.5 rounded bg-zinc-800 text-zinc-200 font-bold">DONE</button></div>
     </div>
   </div>
@@ -1582,8 +2121,10 @@ HTML_UI = r"""<!DOCTYPE html>
     };
 
     let devices = [], flows = [], patchViews = ['All Patches', 'Studios', 'On-Air Tallies'], activePatchView = 'All Patches';
-    let memorySlots = [], timers = [], syslogCfg = { enabled: false, host: '', port: 514 }, eventLogs = [];
+    let memorySlots = [], timers = [], schedResources = [], schedTemplates = [], schedCalendars = [];
+    let syslogCfg = { enabled: false, host: '', port: 514 }, eventLogs = [];
     let editingFlowId = null, draftNodes = [], draftWires = [], editingNodeId = null, pendingWireSourceId = null, wireDragMousePos = null, draggedPaletteKind = null, gridSnapSize = 20, draftTranslatorRules = [];
+    let calCursorDate = new Date(), calViewMode = 'day', pendingCalendarEvents = [], draggedTemplateId = null;
 
     function snap(v) { return Math.max(0, Math.round(v / gridSnapSize) * gridSnapSize); }
     function updateGridSnap(v) { gridSnapSize = parseInt(v, 10) || 20; document.getElementById('flow-canvas').style.backgroundSize = `${gridSnapSize}px ${gridSnapSize}px`; }
@@ -1617,6 +2158,9 @@ HTML_UI = r"""<!DOCTYPE html>
           patchViews = msg.patch_views || patchViews;
           memorySlots = msg.memory_slots || [];
           timers = msg.timers || [];
+          schedResources = msg.sched_resources || [];
+          schedTemplates = msg.sched_templates || [];
+          schedCalendars = msg.sched_calendars || [];
           syslogCfg = msg.syslog || syslogCfg;
           eventLogs = msg.logs || [];
           document.getElementById('syslog-enabled').checked = !!syslogCfg.enabled;
@@ -1628,7 +2172,11 @@ HTML_UI = r"""<!DOCTYPE html>
           renderRegisteredDevicesList();
           renderEventLogs();
           if (!document.getElementById('memory-modal').classList.contains('hidden')) renderMemorySlotsList();
-          if (!document.getElementById('timers-modal').classList.contains('hidden')) renderTimersList();
+          if (!document.getElementById('timers-modal').classList.contains('hidden')) {
+            renderTimersList();
+            renderSchedResourcesList();
+            renderSchedTemplatesList();
+          }
         }
       };
       ws.onclose = () => setTimeout(connectWebSocket, 2000);
@@ -1805,9 +2353,7 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('view-folder-modal').classList.remove('hidden');
       setTimeout(() => document.getElementById('new-view-folder-name').focus(), 40);
     }
-    function closeNewViewModal() {
-      document.getElementById('view-folder-modal').classList.add('hidden');
-    }
+    function closeNewViewModal() { document.getElementById('view-folder-modal').classList.add('hidden'); }
     async function submitNewPatchView(e) {
       e.preventDefault();
       const clean = (document.getElementById('new-view-folder-name').value || '').trim();
@@ -2281,13 +2827,38 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('new-mem-slot-name').value = '';
     }
 
+    // -----------------------------------------------------------------------
+    // Timers & Calendar Scheduling Subtabs
+    // -----------------------------------------------------------------------
+    function switchSchedSubtab(tab) {
+      ['timers', 'resources', 'templates', 'calendars'].forEach(t => {
+        document.getElementById(`sched-pane-${t}`).classList.toggle('hidden', t !== tab);
+        document.getElementById(`sched-subtab-${t}`).className = t === tab
+          ? 'px-2.5 py-1 rounded text-[10px] font-bold bg-cyan-500 text-zinc-950'
+          : 'px-2.5 py-1 rounded text-[10px] font-bold text-zinc-300 hover:text-white';
+      });
+      if (tab === 'resources') renderSchedResourcesList();
+      if (tab === 'templates') renderSchedTemplatesList();
+      if (tab === 'calendars') renderCalendarWorkspace();
+    }
+
     function toggleTimerFormFields() {
       const t = document.getElementById('new-timer-type').value;
       document.getElementById('timer-dow-fields').classList.toggle('hidden', t !== 'day_of_week');
       document.getElementById('timer-interval-fields').classList.toggle('hidden', t !== 'interval');
       document.getElementById('timer-datetime-fields').classList.toggle('hidden', t !== 'date_time');
     }
-    function openTimersModal() { toggleTimerFormFields(); renderTimersList(); document.getElementById('timers-modal').classList.remove('hidden'); }
+    function openTimersModal(tab = 'timers') {
+      const slotOpts = `<option value="">-- NONE --</option>` + memorySlots.map(m => `<option value="${m.id}">${m.name}</option>`).join('');
+      ['res-start-slot', 'res-end-slot', 'tpl-start-slot', 'tpl-end-slot'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = slotOpts;
+      });
+      toggleTimerFormFields();
+      renderTimersList();
+      switchSchedSubtab(tab);
+      document.getElementById('timers-modal').classList.remove('hidden');
+    }
     function closeTimersModal() { document.getElementById('timers-modal').classList.add('hidden'); }
     function renderTimersList() {
       document.getElementById('timers-list').innerHTML = timers.map(t => `<div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
@@ -2311,6 +2882,220 @@ HTML_UI = r"""<!DOCTYPE html>
         enabled: document.getElementById('new-timer-enabled').checked
       }) });
       document.getElementById('new-timer-name').value = '';
+    }
+
+    function renderSchedResourcesList() {
+      document.getElementById('sched-resources-list').innerHTML = schedResources.map(r => `
+        <div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
+          <div class="flex items-center gap-2"><span class="w-3 h-3 rounded" style="background:${r.color}"></span><div><div class="font-bold text-zinc-100">${r.name}</div><div class="text-[10px] text-zinc-400">${r.description || ''}</div></div></div>
+          <button onclick="fetch('/api/sched/resources/${r.id}',{method:'DELETE'})" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
+        </div>
+      `).join('');
+    }
+    async function createSchedResource(e) {
+      e.preventDefault();
+      await fetch('/api/sched/resources', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        name: document.getElementById('res-name').value.trim(),
+        description: document.getElementById('res-desc').value.trim(),
+        color: document.getElementById('res-color').value,
+        start_slot_id: document.getElementById('res-start-slot').value,
+        start_value: document.getElementById('res-start-val').value.trim(),
+        end_slot_id: document.getElementById('res-end-slot').value,
+        end_value: document.getElementById('res-end-val').value.trim()
+      }) });
+      document.getElementById('res-name').value = '';
+    }
+
+    function renderSchedTemplatesList() {
+      document.getElementById('sched-templates-list').innerHTML = schedTemplates.map(t => `
+        <div class="flex items-center justify-between bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
+          <div class="flex items-center gap-2"><span class="w-3 h-3 rounded" style="background:${t.color}"></span><div><div class="font-bold text-zinc-100">${t.name} <span class="text-[9px] text-cyan-300">[${t.timer_type.toUpperCase()} &bull; ${t.duration}]</span></div><div class="text-[10px] text-zinc-400">Start Val: ${t.start_val_by_res ? '&lt;AssignedByResource&gt;' : (t.start_value || '—')} &bull; End Val: ${t.end_val_by_res ? '&lt;AssignedByResource&gt;' : (t.end_value || '—')}</div></div></div>
+          <div class="flex items-center gap-1.5">
+            <button onclick="editSchedTemplate('${t.id}')" class="px-2 py-1 rounded bg-sky-950/70 border border-sky-800 text-sky-300 text-[10px] font-bold">EDIT</button>
+            <button onclick="fetch('/api/sched/templates/${t.id}',{method:'DELETE'})" class="px-2 py-1 rounded bg-red-950/70 border border-red-800 text-red-300 text-[10px] font-bold">DEL</button>
+          </div>
+        </div>
+      `).join('');
+    }
+    function editSchedTemplate(id) {
+      const t = schedTemplates.find(x => x.id === id);
+      if (!t) return;
+      document.getElementById('tpl-edit-id').value = t.id;
+      document.getElementById('tpl-form-heading').textContent = `EDIT TEMPLATE: ${t.name}`;
+      document.getElementById('tpl-cancel-edit-btn').classList.remove('hidden');
+      document.getElementById('tpl-submit-btn').textContent = 'SAVE TEMPLATE';
+      document.getElementById('tpl-name').value = t.name;
+      document.getElementById('tpl-type').value = t.timer_type || 'one_time';
+      document.getElementById('tpl-duration').value = t.duration || '01:00:00';
+      document.getElementById('tpl-color').value = t.color || '#16a34a';
+      document.getElementById('tpl-color-by-res').checked = !!t.color_by_resource;
+      document.getElementById('tpl-sp-res').checked = !!t.start_prop_by_res;
+      document.getElementById('tpl-start-slot').value = t.start_slot_id || '';
+      document.getElementById('tpl-sv-res').checked = !!t.start_val_by_res;
+      document.getElementById('tpl-start-val').value = t.start_value || '';
+      document.getElementById('tpl-ep-res').checked = !!t.end_prop_by_res;
+      document.getElementById('tpl-end-slot').value = t.end_slot_id || '';
+      document.getElementById('tpl-ev-res').checked = !!t.end_val_by_res;
+      document.getElementById('tpl-end-val').value = t.end_value || '';
+    }
+    function resetSchedTemplateForm() {
+      document.getElementById('tpl-edit-id').value = '';
+      document.getElementById('tpl-form-heading').textContent = 'CREATE EVENT TEMPLATE';
+      document.getElementById('tpl-cancel-edit-btn').classList.add('hidden');
+      document.getElementById('tpl-submit-btn').textContent = '+ ADD TEMPLATE';
+      document.getElementById('tpl-name').value = '';
+    }
+    async function saveSchedTemplate(e) {
+      e.preventDefault();
+      const editId = document.getElementById('tpl-edit-id').value;
+      const payload = {
+        name: document.getElementById('tpl-name').value.trim(),
+        timer_type: document.getElementById('tpl-type').value,
+        duration: document.getElementById('tpl-duration').value.trim() || '01:00:00',
+        color: document.getElementById('tpl-color').value,
+        color_by_resource: document.getElementById('tpl-color-by-res').checked,
+        start_prop_by_res: document.getElementById('tpl-sp-res').checked,
+        start_slot_id: document.getElementById('tpl-start-slot').value,
+        start_val_by_res: document.getElementById('tpl-sv-res').checked,
+        start_value: document.getElementById('tpl-start-val').value.trim(),
+        end_prop_by_res: document.getElementById('tpl-ep-res').checked,
+        end_slot_id: document.getElementById('tpl-end-slot').value,
+        end_val_by_res: document.getElementById('tpl-ev-res').checked,
+        end_value: document.getElementById('tpl-end-val').value.trim()
+      };
+      await fetch(editId ? `/api/sched/templates/${editId}` : '/api/sched/templates', {
+        method: editId ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      resetSchedTemplateForm();
+      showToast(editId ? `Updated template "${payload.name}".` : `Created template "${payload.name}".`);
+    }
+    async function createSchedTemplate(e) {
+      e.preventDefault();
+      await fetch('/api/sched/templates', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        name: document.getElementById('tpl-name').value.trim(),
+        timer_type: document.getElementById('tpl-type').value,
+        duration: document.getElementById('tpl-duration').value.trim() || '01:00:00',
+        color: document.getElementById('tpl-color').value,
+        color_by_resource: document.getElementById('tpl-color-by-res').checked,
+        start_prop_by_res: document.getElementById('tpl-sp-res').checked,
+        start_slot_id: document.getElementById('tpl-start-slot').value,
+        start_val_by_res: document.getElementById('tpl-sv-res').checked,
+        start_value: document.getElementById('tpl-start-val').value.trim(),
+        end_prop_by_res: document.getElementById('tpl-ep-res').checked,
+        end_slot_id: document.getElementById('tpl-end-slot').value,
+        end_val_by_res: document.getElementById('tpl-ev-res').checked,
+        end_value: document.getElementById('tpl-end-val').value.trim()
+      }) });
+      document.getElementById('tpl-name').value = '';
+    }
+
+    function setCalendarViewMode(m) {
+      calViewMode = m;
+      ['day', 'week', 'list'].forEach(k => {
+        document.getElementById(`cal-mode-${k}`).className = k === m
+          ? 'px-2.5 py-1 rounded bg-cyan-500 text-zinc-950 font-bold text-[10px]'
+          : 'px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 font-bold text-[10px]';
+      });
+      renderCalendarWorkspace();
+    }
+    function prevCalendarDate() { calCursorDate.setDate(calCursorDate.getDate() - (calViewMode === 'week' ? 7 : 1)); renderCalendarWorkspace(); }
+    function nextCalendarDate() { calCursorDate.setDate(calCursorDate.getDate() + (calViewMode === 'week' ? 7 : 1)); renderCalendarWorkspace(); }
+    function resetCalendarToday() { calCursorDate = new Date(); renderCalendarWorkspace(); }
+
+    function onTemplateDragStart(e, tplId) { draggedTemplateId = tplId; }
+    function onCalendarCellDrop(e, resId, hour) {
+      e.preventDefault();
+      if (!draggedTemplateId) return;
+      const tpl = schedTemplates.find(t => t.id === draggedTemplateId);
+      const res = schedResources.find(r => r.id === resId) || schedResources[0];
+      if (!tpl || !res) return;
+      const durParts = String(tpl.duration || '01:00:00').split(':').map(Number);
+      const durHours = Math.max(1, (durParts[0] || 1) + ((durParts[1] || 0) / 60));
+      const pad = n => String(n).padStart(2, '0');
+      const dateStr = calCursorDate.toISOString().slice(0, 10);
+      const endHour = Math.min(23, Math.floor(hour + durHours));
+      pendingCalendarEvents.push({
+        name: `${tpl.name}_${res.name}_${Math.random().toString(36).substring(2, 6)}`,
+        timer_type: tpl.timer_type === 'recurring' ? 'recurring_resource' : 'resource_event',
+        days: tpl.days || [1, 2, 3, 4, 5],
+        start_time: `${pad(hour)}:00:00`,
+        end_time: `${pad(endHour)}:00:00`,
+        start_dt: `${dateStr}T${pad(hour)}:00:00`,
+        end_dt: `${dateStr}T${pad(endHour)}:00:00`,
+        start_slot_id: tpl.start_prop_by_res ? res.start_slot_id : tpl.start_slot_id,
+        start_value: tpl.start_val_by_res ? res.start_value : tpl.start_value,
+        end_slot_id: tpl.end_prop_by_res ? res.end_slot_id : tpl.end_slot_id,
+        end_value: tpl.end_val_by_res ? res.end_value : tpl.end_value,
+        color: tpl.color_by_res ? res.color : tpl.color,
+        resource_id: res.id,
+        template_id: tpl.id,
+        enabled: true
+      });
+      draggedTemplateId = null;
+      renderCalendarWorkspace();
+      showToast(`Staged "${tpl.name}" on ${res.name} (${pad(hour)}:00). Click APPLY CHANGES to commit.`);
+    }
+
+    async function applyPendingCalendarEvents() {
+      for (const ev of pendingCalendarEvents) {
+        await fetch('/api/timers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ev) });
+      }
+      pendingCalendarEvents = [];
+      showToast('Applied scheduled Resource Events to PULSEGRID Timer Engine.');
+      renderCalendarWorkspace();
+    }
+
+    function renderCalendarWorkspace() {
+      const sel = document.getElementById('active-calendar-select');
+      if (sel && !sel.options.length && schedCalendars.length) {
+        sel.innerHTML = schedCalendars.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+      }
+      document.getElementById('cal-current-date-label').textContent = calCursorDate.toDateString();
+      const cal = schedCalendars.find(c => c.id === (sel ? sel.value : '')) || schedCalendars[0];
+      const resources = cal ? schedResources.filter(r => cal.resource_ids.includes(r.id)) : schedResources;
+      const templates = cal ? schedTemplates.filter(t => cal.template_ids.includes(t.id)) : schedTemplates;
+
+      document.getElementById('cal-templates-sidebar').innerHTML = templates.map(t => `
+        <div draggable="true" ondragstart="onTemplateDragStart(event,'${t.id}')" class="p-2 rounded bg-zinc-900 border border-zinc-700 hover:border-cyan-400 cursor-grab text-[11px] font-bold text-zinc-100 flex items-center justify-between">
+          <span>${t.name}</span><span class="w-2.5 h-2.5 rounded-full" style="background:${t.color}"></span>
+        </div>
+      `).join('');
+
+      const allEvents = [...timers.filter(t => t.resource_id), ...pendingCalendarEvents];
+      const grid = document.getElementById('cal-grid-container');
+      if (calViewMode === 'list') {
+        grid.innerHTML = allEvents.length
+          ? allEvents.map(ev => `<div class="p-2.5 border-b border-zinc-800 flex items-center justify-between"><span class="font-bold" style="color:${ev.color || '#38bdf8'}">${ev.name}</span><span class="text-zinc-400">${ev.start_time || ev.start_dt} &rarr; ${ev.end_time || ev.end_dt}</span></div>`).join('')
+          : `<div class="p-6 text-center text-zinc-500">No scheduled Resource Events yet. Drag a Template onto a Resource slot in DAY view.</div>`;
+        return;
+      }
+
+      const hours = Array.from({ length: 16 }, (_, i) => i + 6);
+      const cols = calViewMode === 'week'
+        ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d, idx) => ({ id: resources[0]?.id || '', label: d, dow: idx }))
+        : resources.map(r => ({ id: r.id, label: r.name, dow: calCursorDate.getDay() }));
+
+      let html = `<table class="w-full border-collapse text-[10px]"><thead><tr class="bg-zinc-900 border-b border-zinc-800"><th class="p-2 w-16 text-zinc-400">TIME</th>`;
+      cols.forEach(c => { html += `<th class="p-2 border-l border-zinc-800 text-zinc-100 font-bold">${c.label}</th>`; });
+      html += `</tr></thead><tbody>`;
+      hours.forEach(h => {
+        const label = `${h > 12 ? h - 12 : h}:00${h >= 12 ? 'pm' : 'am'}`;
+        html += `<tr class="border-b border-zinc-900"><td class="p-1.5 text-zinc-500 text-right pr-2">${label}</td>`;
+        cols.forEach(c => {
+          const matching = allEvents.filter(ev => {
+            const stH = parseInt(String(ev.start_time || '00').slice(0, 2), 10);
+            if (calViewMode === 'week') return stH === h && (ev.days || []).includes(c.dow);
+            return ev.resource_id === c.id && stH === h;
+          });
+          const badges = matching.map(ev => `<div class="px-1.5 py-1 rounded text-white font-bold mb-0.5 truncate" style="background:${ev.color || '#0284c7'}">${ev.name}</div>`).join('');
+          html += `<td ondragover="event.preventDefault()" ondrop="onCalendarCellDrop(event,'${c.id}',${h})" class="p-1 border-l border-zinc-800 hover:bg-zinc-900/70 min-w-[120px] h-8 align-top">${badges}</td>`;
+        });
+        html += `</tr>`;
+      });
+      html += `</tbody></table>`;
+      grid.innerHTML = html;
     }
 
     function renderEventLogs() {

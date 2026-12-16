@@ -1,17 +1,16 @@
 version: "3.8"
 
 services:
-  lighthouse:
+  pulsegrid:
     build: .
-    container_name: lighthouse-litt-controller
+    container_name: pulsegrid-controller
     restart: unless-stopped
-    ports:
-      - "8180:8180"
+    network_mode: host
     volumes:
-      - lighthouse_data:/data
+      - pulsegrid_data:/data
     environment:
       - DATA_DIR=/data
       - PORT=8180
 
 volumes:
-  lighthouse_data:
+  pulsegrid_data:
