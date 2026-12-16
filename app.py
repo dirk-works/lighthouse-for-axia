@@ -847,6 +847,7 @@ class DeviceIn(BaseModel):
     gpio_port: str = "1"
     active_low: bool = True
     segment_pin_map: Dict[str, int] = Field(default_factory=lambda: {"red": 1, "yellow": 2, "green": 3, "blue": 4, "white": 5})
+    segment_labels: Dict[str, str] = Field(default_factory=lambda: {"red": "ON AIR", "yellow": "HOT MIC", "green": "PHONE", "blue": "CODEC", "white": "DOOR"})
     onair85_pin_map: Dict[str, int] = Field(default_factory=lambda: {"in1": 1, "in2": 2, "in3": 3, "in4": 4})
     standby_blue: bool = True
     lw_channel: str = ""
@@ -937,7 +938,6 @@ async def add_device(payload: DeviceIn) -> JSONResponse:
     dev = {
         "id": f"dev-{uuid.uuid4().hex[:6]}",
         "connected": False,
-        "segment_labels": {"red": "ON AIR", "yellow": "HOT MIC", "green": "PHONE", "blue": "CODEC", "white": "DOOR"},
         "segment_states": {"red": False, "yellow": False, "green": False, "blue": False, "white": False},
         "pin_states": {"1": False, "2": False, "3": False, "4": False, "5": False},
         "gpi_states": {"1": False, "2": False, "3": False, "4": False, "5": False},
@@ -1203,6 +1203,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .bpl-standby-blue { background: linear-gradient(135deg, rgba(29, 78, 216, 0.30) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.32) 100%); border: 1.5px solid #3b82f6; box-shadow: 0 0 22px rgba(37, 99, 235, 0.65); }
     .bpl-onair-red { background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%); border: 1.5px solid #ef4444; box-shadow: 0 0 22px rgba(239, 68, 68, 0.75); }
     .bpl-dark-off { background: linear-gradient(135deg, rgba(39, 39, 42, 0.35) 0%, rgba(9, 9, 11, 0.85) 100%); border: 1.5px solid #3f3f46; }
+    @keyframes pg-flash { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0.22; } }
+    @keyframes pg-double { 0%, 14%, 28%, 42% { opacity: 1; } 15%, 27%, 43%, 100% { opacity: 0.22; } }
+    @keyframes pg-triple { 0%, 10%, 20%, 30%, 40%, 50% { opacity: 1; } 11%, 19%, 31%, 39%, 51%, 100% { opacity: 0.22; } }
+    @keyframes pg-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.32; } }
+    @keyframes pg-heartbeat { 0%, 14%, 28%, 44% { opacity: 1; } 18%, 24%, 55%, 100% { opacity: 0.25; } }
+    @keyframes pg-sos {
+      0%, 6%, 12%, 18%, 24%, 30%, 38%, 50%, 56%, 68%, 74%, 86%, 90%, 94% { opacity: 1; }
+      7%, 11%, 19%, 23%, 31%, 37%, 51%, 55%, 69%, 73%, 87%, 89%, 95%, 100% { opacity: 0.2; }
+    }
+    .anim-flashing, .anim-blink { animation: pg-flash 0.9s infinite; }
+    .anim-slow_flash { animation: pg-flash 1.8s infinite; }
+    .anim-fast_flash, .anim-flash { animation: pg-flash 0.35s infinite; }
+    .anim-crazy_flash { animation: pg-flash 0.16s infinite; }
+    .anim-double_pulse { animation: pg-double 1.2s infinite; }
+    .anim-triple_flash, .anim-triple_strobe { animation: pg-triple 1.3s infinite; }
+    .anim-pulse, .anim-around_world { animation: pg-pulse 1.4s ease-in-out infinite; }
+    .anim-heartbeat { animation: pg-heartbeat 1.3s infinite; }
+    .anim-sos { animation: pg-sos 2.8s infinite; }
+    .anim-half_brightness { opacity: 0.62; }
+    .anim-quarter_bright { opacity: 0.38; }
     .flow-grid-bg { background-color: #09090b; background-image: radial-gradient(rgba(161, 161, 170, 0.14) 1.25px, transparent 1.25px); background-size: 20px 20px; }
     .flow-node { position: absolute; width: 200px; border-radius: 6px; background: #141417; border: 1px solid #3f3f46; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65); cursor: grab; z-index: 10; }
     .flow-node.node-active { border-color: #10b981; box-shadow: 0 0 16px rgba(16, 185, 129, 0.45); }
@@ -1431,24 +1451,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">LWRP PORT</label>
-            <input id="dev-port" type="number" value="93" required class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100" />
-          </div>
-        </div>
-        <div class="flex items-center gap-6 bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
-          <label class="flex items-center gap-2 text-zinc-200 font-bold cursor-pointer"><input id="dev-enable-gpio" type="checkbox" checked onchange="toggleDeviceTypeFields()" class="accent-emerald-500 w-4 h-4" /> GPIO</label>
-          <label class="flex items-center gap-2 text-zinc-200 font-bold cursor-pointer"><input id="dev-enable-audio" type="checkbox" onchange="toggleDeviceTypeFields()" class="accent-sky-500 w-4 h-4" /> AUDIO</label>
-        </div>
-        <div id="gpio-settings-section" class="space-y-2.5 bg-zinc-950/80 border border-zinc-800 p-3 rounded">
-          <div class="grid grid-cols-2 gap-2">
-            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">GPIO / LOGIC PORT</label><input id="dev-gpio" type="text" value="1" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" /></div>
-            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">OUTPUT POLARITY</label><select id="dev-polarity" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100"><option value="true">ACTIVE LOW (STANDARD)</option><option value="false">ACTIVE HIGH</option></select></div>
-          </div>
-          <div id="litt-pin-fields" class="grid grid-cols-5 gap-1.5 pt-1">
-            <div><label class="block text-[9px] text-red-400 font-bold">RED PIN</label><input id="pin-red" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
-            <div><label class="block text-[9px] text-amber-400 font-bold">YEL PIN</label><input id="pin-yellow" type="number" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
-            <div><label class="block text-[9px] text-emerald-400 font-bold">GRN PIN</label><input id="pin-green" type="number" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
-            <div><label class="block text-[9px] text-sky-400 font-bold">BLU PIN</label><input id="pin-blue" type="number" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
-            <div><label class="block text-[9px] text-zinc-200 font-bold">WHT PIN</label><input id="pin-white" type="number" value="5" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
+          <div id="litt-pin-fields" class="space-y-2 pt-1">
+            <div class="grid grid-cols-5 gap-1.5">
+              <div><label class="block text-[9px] text-red-400 font-bold">RED PIN</label><input id="pin-red" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
+              <div><label class="block text-[9px] text-amber-400 font-bold">YEL PIN</label><input id="pin-yellow" type="number" value="2" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
+              <div><label class="block text-[9px] text-emerald-400 font-bold">GRN PIN</label><input id="pin-green" type="number" value="3" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
+              <div><label class="block text-[9px] text-sky-400 font-bold">BLU PIN</label><input id="pin-blue" type="number" value="4" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
+              <div><label class="block text-[9px] text-zinc-200 font-bold">WHT PIN</label><input id="pin-white" type="number" value="5" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
+            </div>
+            <div>
+              <label class="block text-[9px] text-zinc-400 font-bold uppercase mb-1">SEGMENT LABELS (LEAVE BLANK FOR NO LABEL)</label>
+              <div class="grid grid-cols-5 gap-1.5">
+                <input id="lbl-red" type="text" placeholder="NONE" class="w-full bg-black border border-zinc-700 px-1 py-1 text-center text-[10px] text-red-300 uppercase" />
+                <input id="lbl-yellow" type="text" placeholder="NONE" class="w-full bg-black border border-zinc-700 px-1 py-1 text-center text-[10px] text-amber-300 uppercase" />
+                <input id="lbl-green" type="text" placeholder="NONE" class="w-full bg-black border border-zinc-700 px-1 py-1 text-center text-[10px] text-emerald-300 uppercase" />
+                <input id="lbl-blue" type="text" placeholder="NONE" class="w-full bg-black border border-zinc-700 px-1 py-1 text-center text-[10px] text-sky-300 uppercase" />
+                <input id="lbl-white" type="text" placeholder="NONE" class="w-full bg-black border border-zinc-700 px-1 py-1 text-center text-[10px] text-zinc-200 uppercase" />
+              </div>
+            </div>
           </div>
           <div id="bpl-pin-fields" class="hidden space-y-2 pt-1">
             <div class="grid grid-cols-4 gap-1.5">
@@ -1922,8 +1942,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
         const dot = dev.connected ? 'bg-emerald-500' : 'bg-red-500';
         if (dev.device_type === 'titus_bpl') {
           const active = dev.sign_active;
-          const modeLabel = (ONAIR85_MODES[dev.onair85_mode] || ONAIR85_MODES.off).label.toUpperCase();
-          const bladeClass = active ? 'bpl-onair-red' : (dev.standby_blue ? 'bpl-standby-blue' : 'bpl-dark-off');
+          const modeKey = dev.onair85_mode || 'off';
+          const modeLabel = (ONAIR85_MODES[modeKey] || ONAIR85_MODES.off).label.toUpperCase();
+          const animClass = active && modeKey !== 'steady_on' && modeKey !== 'off' ? `anim-${modeKey}` : '';
+          const bladeClass = active ? `bpl-onair-red ${animClass}` : (dev.standby_blue ? 'bpl-standby-blue' : 'bpl-dark-off');
           const stroke = active ? '#fca5a5' : (dev.standby_blue ? '#93c5fd' : '#52525b');
           const glow = active ? '#ef4444' : (dev.standby_blue ? '#3b82f6' : '#3f3f46');
           return `<div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-5 flex flex-col justify-between gap-4">
@@ -1934,7 +1956,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
         }
         const segs = ['red', 'yellow', 'green', 'blue', 'white'].map((s, idx) => {
           const on = !!(dev.segment_states && dev.segment_states[s]);
-          return `${idx > 0 ? '<div class="w-24 h-1.5 litt-metal-ring"></div>' : ''}<div class="w-24 h-9 litt-cylinder-body ${on ? 'seg-on-' + s : 'seg-off-' + s} flex items-center justify-between px-2.5 text-[10px] font-mono-tech font-extrabold"><span>${(dev.segment_labels && dev.segment_labels[s]) || s.toUpperCase()}</span><span>P${dev.segment_pin_map[s]}</span></div>`;
+          const pat = dev.segment_patterns && dev.segment_patterns[s];
+          const segAnim = on && pat && pat !== 'solid' ? `anim-${pat}` : '';
+          const lblMap = dev.segment_labels || {};
+          const lblText = Object.prototype.hasOwnProperty.call(lblMap, s) ? String(lblMap[s] ?? '').trim() : s.toUpperCase();
+          return `${idx > 0 ? '<div class="w-24 h-1.5 litt-metal-ring"></div>' : ''}<div class="w-24 h-9 litt-cylinder-body ${on ? 'seg-on-' + s + ' ' + segAnim : 'seg-off-' + s} flex items-center ${lblText ? 'justify-between' : 'justify-end'} px-2.5 text-[10px] font-mono-tech font-extrabold">${lblText ? `<span class="truncate">${lblText}</span>` : ''}<span>P${dev.segment_pin_map[s]}</span></div>`;
         }).join('');
         return `<div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-5 flex flex-col justify-between gap-4">
           <div class="flex items-start justify-between"><div><div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full ${dot}"></span><h3 class="font-mono-tech font-extrabold text-sm text-zinc-100">${dev.name}</h3></div><p class="text-[11px] font-mono-tech text-zinc-400 mt-0.5">${dev.host}:${dev.port} &bull; PORT ${dev.gpio_port}</p></div><span class="text-[10px] font-mono-tech font-bold px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300">YELLOWTEC LITT</span></div>
@@ -2009,12 +2035,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
         document.getElementById('dev-gpio').value = d.gpio_port;
         document.getElementById('dev-polarity').value = d.active_low ? 'true' : 'false';
         document.getElementById('dev-lw-channel').value = d.lw_channel || '';
+        const pm = d.segment_pin_map || { red: 1, yellow: 2, green: 3, blue: 4, white: 5 };
+        ['red', 'yellow', 'green', 'blue', 'white'].forEach((c, i) => {
+          document.getElementById(`pin-${c}`).value = pm[c] || (i + 1);
+          const lm = d.segment_labels || {};
+          document.getElementById(`lbl-${c}`).value = Object.prototype.hasOwnProperty.call(lm, c) ? (lm[c] ?? '') : '';
+        });
       } else {
         document.getElementById('device-modal-title').textContent = 'ADD NEW DEVICE';
         document.getElementById('edit-device-id').value = '';
         document.getElementById('device-form').reset();
         document.getElementById('dev-port').value = 93;
         document.getElementById('dev-enable-gpio').checked = true;
+        ['red', 'yellow', 'green', 'blue', 'white'].forEach(c => { document.getElementById(`lbl-${c}`).value = ''; });
       }
       toggleDeviceTypeFields();
       document.getElementById('device-modal').classList.remove('hidden');
@@ -2040,6 +2073,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
           green: parseInt(document.getElementById('pin-green').value, 10) || 3,
           blue: parseInt(document.getElementById('pin-blue').value, 10) || 4,
           white: parseInt(document.getElementById('pin-white').value, 10) || 5
+        },
+        segment_labels: {
+          red: document.getElementById('lbl-red').value.trim().toUpperCase(),
+          yellow: document.getElementById('lbl-yellow').value.trim().toUpperCase(),
+          green: document.getElementById('lbl-green').value.trim().toUpperCase(),
+          blue: document.getElementById('lbl-blue').value.trim().toUpperCase(),
+          white: document.getElementById('lbl-white').value.trim().toUpperCase()
         },
         onair85_pin_map: {
           in1: parseInt(document.getElementById('bpl-in1').value, 10) || 1,
