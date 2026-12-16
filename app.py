@@ -194,9 +194,9 @@ class LwrpManager:
                 if not dev.get("connected"):
                     dev["connected"] = True
                     self.ctrl.logger.log("LWRP", f"Connected to {dev['name']} ({host}:{port})", "INFO", self.ctrl.state.get("syslog"))
-
-                # Authenticate & subscribe to GPI/GPO state changes + Console Faders + Source/Dest tables
-                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD FACH\r\nSRC\r\nDST\r\nFACH\r\n")
+                # Authenticate & subscribe to GPI/GPO state changes + Console Faders + Source/Dest tables + Audio Levels
+                lvl_subs = "\r\n".join([f"ADD LVL SRC {i}\r\nADD LVL DST {i}" for i in range(1, 9)])
+                writer.write(f"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD FACH\r\nSRC\r\nDST\r\nFACH\r\n{lvl_subs}\r\n".encode("utf-8"))
                 await writer.drain()
                 self.last_gpo_mask = {k: v for k, v in self.last_gpo_mask.items() if k[0] != dev_id}
                 await self.ctrl.evaluate_and_apply()
@@ -271,32 +271,29 @@ class LwrpManager:
         if m_fach:
             ch_num = int(m_fach.group(1))
             rest = m_fach.group(2)
-            m_on = re.search(r"(?:ON_State|STATE)\s*:\s*(ON|OFF|1|0|TRUE|FALSE)", rest, re.IGNORECASE)
-            if m_on:
-                is_on = m_on.group(1).upper() in ("ON", "1", "TRUE")
-                host_map = self.ctrl.fader_cache.setdefault(dev["host"], {})
-                if host_map.get(ch_num) != is_on:
-                    host_map[ch_num] = is_on
-                    self.ctrl.logger.log("LWRP", f"[{dev['name']}] Fader #{ch_num} ON_State -> {'ON' if is_on else 'OFF'}", "INFO", self.ctrl.state.get("syslog"))
-                    await self.ctrl.evaluate_and_apply()
-            return
-
-        # Map Livewire channel (e.g. 18114) to xNode SRC/DST port number from SRC/DST responses
+        # Map Livewire channel (e.g. 18114 or 239.192.70.194) to xNode SRC/DST port number
         m_port = re.match(r"^(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
         if m_port and dev.get("lw_channel"):
             direction = m_port.group(1).upper()
             port_num = m_port.group(2)
             rest = m_port.group(3)
             wanted_ch = str(dev.get("lw_channel", "")).strip()
-            if wanted_ch and (re.search(rf"\b(?:LWCH|CH|RTPA)\s*[:=]\s*\"?{re.escape(wanted_ch)}\b", rest, re.IGNORECASE) or f":{wanted_ch}" in rest or f" {wanted_ch}" in rest):
+            wanted_mcast = livewire_channel_to_multicast(wanted_ch) or ""
+            matched_ch = wanted_ch and (
+                re.search(rf"\b(?:LWCH|CH|RTPA)\s*[:=]\s*\"?{re.escape(wanted_ch)}\b", rest, re.IGNORECASE)
+                or f":{wanted_ch}" in rest
+                or f" {wanted_ch}" in rest
+            )
+            matched_ip = wanted_mcast and (wanted_mcast in rest)
+            if matched_ch or matched_ip:
                 if dev.get("_lwrp_lvl_cmd") != f"LVL {direction} {port_num}":
-                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Mapped Livewire CH {wanted_ch} -> {direction} {port_num}", "INFO", self.ctrl.state.get("syslog"))
+                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Mapped CH {wanted_ch} ({wanted_mcast}) -> {direction} {port_num}", "INFO", self.ctrl.state.get("syslog"))
                 dev["_lwrp_lvl_cmd"] = f"LVL {direction} {port_num}"
                 dev["_lwrp_matched_dir"] = direction
                 dev["_lwrp_matched_port"] = port_num
             return
 
-        # Parse LWRP Audio Level: LVL SRC 1 L:-14.2 R:-13.8 or LVL DST 1 PEAK_L:-14.2 ...
+        # Parse LWRP Audio Level: LVL SRC 1 L:-14.2 R:-13.8 or LVL DST 1 PEAK_L:-142 PEAK_R:-138 ...
         m_lvl = re.match(r"^LVL\s+(SRC|DST)\s+(\d+)\b(.*)$", line, re.IGNORECASE)
         if m_lvl:
             direction = m_lvl.group(1).upper()
@@ -306,7 +303,7 @@ class LwrpManager:
             matched_port = dev.get("_lwrp_matched_port")
             if matched_dir and matched_port and (direction != matched_dir or port_num != matched_port):
                 return
-            db_matches = re.findall(r"(?:PEAK_[LR]|RMS_[LR]|[LR]):(-?\d+(?:\.\d+)?)", rest, re.IGNORECASE)
+            db_matches = re.findall(r"(?:PEAK_[LR]|RMS_[LR]|[LR])\s*:\s*(-?\d+(?:\.\d+)?)", rest, re.IGNORECASE)
             if db_matches:
                 vals = []
                 for raw_v in db_matches:
@@ -318,6 +315,9 @@ class LwrpManager:
                 if not matched_dir and peak_db <= -59.5 and dev.get("audio_db", -60.0) > -59.5:
                     return
                 peak_db = max(-60.0, min(0.0, peak_db))
+                if not dev.get("_logged_first_lvl"):
+                    dev["_logged_first_lvl"] = True
+                    self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Receiving LWRP LVL ({direction} {port_num}): {round(peak_db, 1)} dBFS", "INFO", self.ctrl.state.get("syslog"))
                 dev["audio_db"] = round(peak_db, 1)
                 dev["_last_lwrp_lvl_ts"] = time.monotonic()
 
