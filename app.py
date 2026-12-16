@@ -1451,6 +1451,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">LWRP PORT</label>
+            <input id="dev-port" type="number" value="93" required class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100" />
+          </div>
+        </div>
+        <div class="flex items-center gap-6 bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
+          <label class="flex items-center gap-2 text-zinc-200 font-bold cursor-pointer">
+            <input id="dev-enable-gpio" type="checkbox" checked onchange="toggleDeviceTypeFields()" class="accent-emerald-500 w-4 h-4" /> GPIO
+          </label>
+          <label class="flex items-center gap-2 text-zinc-200 font-bold cursor-pointer">
+            <input id="dev-enable-audio" type="checkbox" onchange="toggleDeviceTypeFields()" class="accent-sky-500 w-4 h-4" /> AUDIO
+          </label>
+        </div>
+        <div id="gpio-settings-section" class="space-y-2.5 bg-zinc-950/80 border border-zinc-800 p-3 rounded">
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">GPIO / LOGIC PORT</label>
+              <input id="dev-gpio" type="text" value="1" placeholder="1 or LP-1" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" />
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">OUTPUT POLARITY</label>
+              <select id="dev-polarity" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100">
+                <option value="true">ACTIVE LOW (STANDARD)</option>
+                <option value="false">ACTIVE HIGH</option>
+              </select>
+            </div>
+          </div>
           <div id="litt-pin-fields" class="space-y-2 pt-1">
             <div class="grid grid-cols-5 gap-1.5">
               <div><label class="block text-[9px] text-red-400 font-bold">RED PIN</label><input id="pin-red" type="number" value="1" min="1" max="5" class="w-full bg-black border border-zinc-700 px-1.5 py-1 text-center text-zinc-100" /></div>
