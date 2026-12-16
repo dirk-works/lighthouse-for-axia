@@ -195,8 +195,8 @@ class LwrpManager:
                     dev["connected"] = True
                     self.ctrl.logger.log("LWRP", f"Connected to {dev['name']} ({host}:{port})", "INFO", self.ctrl.state.get("syslog"))
 
-                # Authenticate & subscribe to GPI/GPO state changes + Audio LVL updates
-                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD LVL\r\nLVL\r\n")
+                # Authenticate & subscribe to GPI/GPO state changes + Audio LVL + Console Faders
+                writer.write(b"LOGIN\r\nADD GPI\r\nADD GPO\r\nADD LVL\r\nADD FACH\r\nLVL\r\nFACH\r\n")
                 await writer.drain()
                 self.last_gpo_mask = {k: v for k, v in self.last_gpo_mask.items() if k[0] != dev_id}
                 await self.ctrl.evaluate_and_apply()
@@ -265,6 +265,21 @@ class LwrpManager:
             pin_states = dev.setdefault("pin_states", {str(i): False for i in range(1, 6)})
             for idx, ch in enumerate(mask, start=1):
                 pin_states[str(idx)] = (ch == "l") if active_low else (ch == "H")
+            return
+
+        # Parse Console Fader Channel State: FACH <ch> ... ON_State:ON|OFF (or ON:1|0)
+        m_fach = re.match(r"^FACH\s+(\d+)\b(.*)$", line, re.IGNORECASE)
+        if m_fach:
+            fader_num = int(m_fach.group(1))
+            rest = m_fach.group(2)
+            m_on = re.search(r"\b(?:ON_State|ON)\s*[:=]\s*(ON|OFF|1|0|TRUE|FALSE)\b", rest, re.IGNORECASE)
+            if m_on:
+                is_on = m_on.group(1).upper() in ("ON", "1", "TRUE")
+                host_faders = self.ctrl.fader_cache.setdefault(dev["host"], {})
+                if host_faders.get(fader_num) != is_on:
+                    host_faders[fader_num] = is_on
+                    dev["fader_states"] = {str(k): v for k, v in host_faders.items()}
+                    await self.ctrl.evaluate_and_apply()
             return
 
         # Parse LWRP Audio Level: LVL SRC <ch> L:<db> R:<db> or LVL DST <ch> ...
@@ -421,6 +436,7 @@ class PulseGridController:
         self.audio = LivewireAudioMonitor(self)
         self.ws_clients: List[WebSocket] = []
         self.gpi_cache: Dict[Tuple[str, str], Dict[int, bool]] = {}
+        self.fader_cache: Dict[str, Dict[int, bool]] = {}
         self.sim_inputs: Dict[str, bool] = {}
         self.silence_since: Dict[str, float] = {}
         self.endpoint_prev_trigger: Dict[str, bool] = {}
@@ -484,6 +500,22 @@ class PulseGridController:
             return val
         return str(val).strip().lower() in ("true", "1", "on", "low", "l", "yes", "active", "ringing", "on_air", "audiosilent")
 
+    @staticmethod
+    def _parse_fader_list(spec: str) -> List[int]:
+        """Parse fader specification like '1', '1,2,3', or '1-4' into integer fader numbers."""
+        nums: List[int] = []
+        for part in re.split(r"[,\s]+", str(spec or "1").strip()):
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                if a.isdigit() and b.isdigit():
+                    lo, hi = int(a), int(b)
+                    nums.extend(range(min(lo, hi), max(lo, hi) + 1))
+            elif part.isdigit():
+                nums.append(int(part))
+        return nums or [1]
+
     def _get_start_point_value(self, node: Dict[str, Any]) -> Tuple[str, bool]:
         if node.get("enabled") is False:
             return ("Disabled", False)
@@ -491,6 +523,16 @@ class PulseGridController:
         cfg = node.get("config", {})
         src = cfg.get("source_type", "gpi")
         sim = bool(self.sim_inputs.get(nid, False))
+
+        if src == "fader":
+            host = cfg.get("fader_host", "").strip()
+            faders = self._parse_fader_list(cfg.get("fader_channels", "1"))
+            match_mode = cfg.get("fader_mode", "any")
+            host_map = self.fader_cache.get(host, {})
+            states_list = [bool(host_map.get(ch, False)) for ch in faders]
+            hw_active = all(states_list) if (match_mode == "all" and states_list) else any(states_list)
+            triggered = sim or hw_active
+            return ("ON" if triggered else "OFF", triggered)
 
         if src == "memory_slot":
             slot = next((m for m in self.state.get("memory_slots", []) if m["id"] == cfg.get("memory_slot_id")), None)
@@ -969,23 +1011,23 @@ async def update_flow(flow_id: str, payload: FlowIn) -> JSONResponse:
     save_state(controller.state)
     controller.audio.sync_streams()
     await controller.evaluate_and_apply()
-    await controller.broadcast_state()
-    return JSONResponse(flow)
-
-
-@app.delete("/api/flows/{flow_id}")
-async def delete_flow(flow_id: str) -> JSONResponse:
-    controller.state["flows"] = [f for f in controller.state.get("flows", []) if f["id"] != flow_id]
-    save_state(controller.state)
-    await controller.evaluate_and_apply()
-    await controller.broadcast_state()
-    return JSONResponse({"ok": True})
+class SimInputIn(BaseModel):
+    draft_flow: Optional[Dict[str, Any]] = None
 
 
 @app.post("/api/sim-input/{node_id}")
-async def toggle_sim_input(node_id: str) -> JSONResponse:
+async def toggle_sim_input(node_id: str, payload: Optional[SimInputIn] = None) -> JSONResponse:
     cur = bool(controller.sim_inputs.get(node_id, False))
     controller.sim_inputs[node_id] = not cur
+    if payload and payload.draft_flow:
+        df = payload.draft_flow
+        existing = next((f for f in controller.state.get("flows", []) if f["id"] == df.get("id")), None)
+        if existing:
+            existing.update(df)
+        else:
+            temp_id = df.get("id") or "__draft_preview__"
+            controller.state["flows"] = [f for f in controller.state.get("flows", []) if f["id"] != temp_id]
+            controller.state["flows"].append({**df, "id": temp_id})
     await controller.evaluate_and_apply()
     await controller.broadcast_state()
     return JSONResponse({"node_id": node_id, "active": controller.sim_inputs[node_id]})
@@ -1447,12 +1489,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <div>
             <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">START POINT PROPERTY SOURCE</label>
             <select id="nm-in-source" onchange="toggleNodeInputSubfields()" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-emerald-300 font-bold uppercase">
+              <option value="fader">CONSOLE FADER &rarr; ON_STATE (ON / OFF)</option>
               <option value="gpi">GPIO &rarr; PINSTATE (LOW / HIGH)</option>
               <option value="telos_vx">TELOS VX &rarr; CALL STATE</option>
               <option value="silence">AUDIO ALARM &rarr; ALARMSTATE</option>
               <option value="memory_slot">MEMORY SLOT &rarr; SLOTVALUE</option>
               <option value="timer">TIMER &rarr; ELAPSED / ACTIVE WINDOW</option>
             </select>
+          </div>
+          <div id="nm-in-fader" class="space-y-2">
+            <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PREFILL CONSOLE FROM DEVICE</label><select id="nm-fader-device-preset" onchange="applyFaderDevicePreset(this.value)" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-sky-300 font-bold"></select></div>
+            <div class="grid grid-cols-3 gap-2">
+              <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">CONSOLE IP</label><input id="nm-fader-host" type="text" placeholder="172.26.173.130" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" /></div>
+              <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">FADER #(S)</label><input id="nm-fader-channels" type="text" value="1,2,3" placeholder="1 or 1,2,3 or 1-4" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100" /></div>
+              <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">TRIGGER MODE</label><select id="nm-fader-mode" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-zinc-100"><option value="any">ANY FADER ON</option><option value="all">ALL FADERS ON</option></select></div>
+            </div>
+            <p class="text-[10px] text-zinc-400">Watches <span class="text-emerald-300 font-bold">FaCH #N &rarr; ON_State</span> directly over TCP port 93 (independent of CR/Studio Monitor Logic Ports).</p>
           </div>
           <div id="nm-in-gpi" class="space-y-2">
             <div><label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">PREFILL FROM DEVICE</label><select id="nm-gpi-device-preset" onchange="applyGpiDevicePreset(this.value)" class="w-full bg-black border border-zinc-700 px-2 py-1.5 text-sky-300 font-bold"></select></div>
@@ -2126,7 +2178,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const id = 'node-' + Math.random().toString(36).substring(2, 7);
       const titles = { input: 'Start Point', translator: 'ListTranslator', gate: 'AND Combiner', delay: 'Delay Combiner', output: 'End Point' };
       const configs = {
-        input: { source_type: 'gpi', host: '', gpi_port: '1', gpi_pin: 1, active_low: true, memory_slot_id: memorySlots[0]?.id || '', timer_id: timers[0]?.id || '', timer_prop: 'Elapsed' },
+        input: { source_type: 'fader', fader_host: '', fader_channels: '1,2,3', fader_mode: 'any', host: '', gpi_port: '1', gpi_pin: 1, active_low: true, memory_slot_id: memorySlots[0]?.id || '', timer_id: timers[0]?.id || '', timer_prop: 'Elapsed' },
         translator: { tr_mode: 'list', rules: [{ from: 'Low', to: 'True' }, { from: '*', to: 'False' }], tr_expr: 'IN1 AND NOT IN2', skip_startup: false, recursion: '20/1000' },
         gate: { gate_type: 'gate_and', raise_output: 'on_change', case_insensitive: true },
         delay: { delay_ms: 1000, reset_on_change: true, output_value_mode: 'start', cancel_value: '', clear_after: false, clear_value: 'False' },
@@ -2147,14 +2199,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       `).join('');
     }
-    function addTranslatorRuleRow() { draftTranslatorRules.push({ from: '*', to: 'False' }); renderTranslatorRulesList(); }
-    function toggleTranslatorStatementField() {
-      const m = document.getElementById('nm-tr-mode').value;
-      document.getElementById('nm-tr-list-wrap').classList.toggle('hidden', m !== 'list');
-      document.getElementById('nm-tr-statement-wrap').classList.toggle('hidden', m !== 'statement');
-    }
-    function toggleCombinerSubfields() {
-      document.getElementById('nm-equality-wrap').classList.toggle('hidden', document.getElementById('nm-gate-type').value !== 'equality');
+    function applyFaderDevicePreset(id) {
+      const d = devices.find(x => x.id === id);
+      if (!d) return;
+      document.getElementById('nm-fader-host').value = d.host;
     }
     function applyGpiDevicePreset(id) {
       const d = devices.find(x => x.id === id);
@@ -2177,11 +2225,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
       ['input', 'gate', 'translator', 'delay', 'output'].forEach(k => document.getElementById(`nm-${k}-fields`).classList.toggle('hidden', n.kind !== k));
 
       if (n.kind === 'input') {
+        document.getElementById('nm-fader-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + devices.map(d => `<option value="${d.id}">${d.name} (${d.host})</option>`).join('');
         document.getElementById('nm-gpi-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + devices.map(d => `<option value="${d.id}">${d.name} (${d.host})</option>`).join('');
         document.getElementById('nm-sil-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + devices.filter(d => d.lw_channel).map(d => `<option value="${d.id}">${d.name} (${d.lw_channel})</option>`).join('');
         document.getElementById('nm-mem-in-slot').innerHTML = memorySlots.map(m => `<option value="${m.id}">${m.name}</option>`).join('');
         document.getElementById('nm-timer-in-id').innerHTML = timers.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
         document.getElementById('nm-in-source').value = n.config.source_type || 'gpi';
+        document.getElementById('nm-fader-host').value = n.config.fader_host || '';
+        document.getElementById('nm-fader-channels').value = n.config.fader_channels || '1,2,3';
+        document.getElementById('nm-fader-mode').value = n.config.fader_mode || 'any';
         document.getElementById('nm-gpi-host').value = n.config.host || '';
         document.getElementById('nm-gpi-port').value = n.config.gpi_port || '1';
         document.getElementById('nm-gpi-pin').value = n.config.gpi_pin || 1;
@@ -2245,6 +2297,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
     function toggleNodeInputSubfields() {
       const s = document.getElementById('nm-in-source').value;
+      document.getElementById('nm-in-fader').classList.toggle('hidden', s !== 'fader');
       document.getElementById('nm-in-gpi').classList.toggle('hidden', s !== 'gpi');
       document.getElementById('nm-in-vx').classList.toggle('hidden', s !== 'telos_vx');
       document.getElementById('nm-in-silence').classList.toggle('hidden', s !== 'silence');
@@ -2280,6 +2333,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       if (n.kind === 'input') {
         n.config = {
           source_type: document.getElementById('nm-in-source').value,
+          fader_host: document.getElementById('nm-fader-host').value.trim(),
+          fader_channels: document.getElementById('nm-fader-channels').value.trim() || '1',
+          fader_mode: document.getElementById('nm-fader-mode').value,
           host: document.getElementById('nm-gpi-host').value.trim(),
           gpi_port: document.getElementById('nm-gpi-port').value.trim() || '1',
           gpi_pin: parseInt(document.getElementById('nm-gpi-pin').value, 10) || 1,
@@ -2352,7 +2408,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
       if (n) n.simActive = !n.simActive;
       renderFlowCanvas();
       try {
-        const res = await fetch(`/api/sim-input/${id}`, { method: 'POST' });
+        const draftPayload = {
+          id: editingFlowId || '__draft_preview__',
+          name: document.getElementById('flow-editor-name').value.trim() || 'Draft Patch',
+          view: document.getElementById('flow-editor-view').value || 'Studios',
+          enabled: true,
+          nodes: draftNodes,
+          wires: draftWires
+        };
+        const res = await fetch(`/api/sim-input/${id}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ draft_flow: draftPayload })
+        });
         if (res.ok) {
           const data = await res.json();
           if (n) n.simActive = !!data.active;
@@ -2467,7 +2535,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
         const isActive = !isBypass && activeIds.has(n.id);
         const hdr = isIn ? 'bg-emerald-950/90 border-emerald-800 text-emerald-300' : (isOut ? 'bg-sky-950/90 border-sky-800 text-sky-300' : (n.kind === 'translator' ? 'bg-purple-950/90 border-purple-800 text-purple-300' : (n.kind === 'delay' ? 'bg-cyan-950/90 border-cyan-800 text-cyan-300' : 'bg-amber-950/90 border-amber-800 text-amber-300')));
         let body = n.kind.toUpperCase();
-        if (isIn) body = `${(n.config.source_type || 'gpi').toUpperCase()} (${n.config.host || n.config.sil_src || 'SLOT'})`;
+        if (isIn) {
+          const st = n.config.source_type || 'gpi';
+          body = st === 'fader'
+            ? `FADER ${n.config.fader_channels || '1'} (${n.config.fader_host || 'CONSOLE'})`
+            : `${st.toUpperCase()} (${n.config.host || n.config.sil_src || 'SLOT'})`;
+        }
         else if (n.kind === 'translator') body = ((n.config.rules || []).slice(0, 2).map(r => `${r.from}=${r.to}`).join(' | ')) || 'LIST TRANSLATOR';
         else if (n.kind === 'delay') body = `${n.config.delay_ms || 1000} ms`;
         else if (n.kind === 'gate') body = (ALL_GATE_DEFINITIONS[n.config.gate_type] || ALL_GATE_DEFINITIONS.gate_and).label;
