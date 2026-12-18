@@ -176,9 +176,12 @@ class LwrpManager:
                 del self.lwcp_connections[dev_id]
         for dev in devices:
             dev_id = dev["id"]
+            if dev.get("parent_device_id"):
+                # Fixtures linked to a parent xNode share the parent's LWRP connection
+                continue
             if dev_id not in self.connections or self.connections[dev_id].done():
                 self.connections[dev_id] = asyncio.create_task(self._device_loop(dev_id))
-            if dev.get("device_type") == "axia_node" and (dev_id not in self.lwcp_connections or self.lwcp_connections[dev_id].done()):
+            if dev.get("device_type") == "axia_console" and (dev_id not in self.lwcp_connections or self.lwcp_connections[dev_id].done()):
                 self.lwcp_connections[dev_id] = asyncio.create_task(self._lwcp_fader_loop(dev_id))
 
     async def _lwcp_fader_loop(self, dev_id: str) -> None:
@@ -402,7 +405,13 @@ class LwrpManager:
     async def set_gpo_pins(self, dev: Dict[str, Any], desired_pins: Dict[int, bool]) -> None:
         if dev.get("enable_gpio") is False:
             return
-        dev_id = dev["id"]
+        parent_id = dev.get("parent_device_id") or ""
+        target_dev = dev
+        if parent_id:
+            found_parent = next((d for d in self.ctrl.state.get("devices", []) if d["id"] == parent_id), None)
+            if found_parent:
+                target_dev = found_parent
+        dev_id = target_dev["id"]
         port_str = str(dev.get("gpio_port", "1")).strip() or "1"
         active_low = dev.get("active_low", True)
         chars = []
@@ -880,43 +889,43 @@ class PulseGridController:
 
                 dev = next((d for d in devices if d["id"] == target_id), None)
                 if not dev:
+                continue
+
+            action = cfg.get("action", "follow")
+            dtype = dev.get("device_type", "litt")
+
+            if dtype == "titus_bpl":
+                if action == "swap":
+                    if rising:
+                        dev["_swap_bpl"] = not dev.get("_swap_bpl", False)
+                    if not dev.get("_swap_bpl", False):
+                        continue
+                elif not active:
                     continue
-
-                action = cfg.get("action", "follow")
-                dtype = dev.get("device_type", "litt")
-
-                if dtype == "titus_bpl":
-                    if action == "swap":
-                        if rising:
-                            dev["_swap_bpl"] = not dev.get("_swap_bpl", False)
-                        if not dev.get("_swap_bpl", False):
-                            continue
-                    elif not active:
-                        continue
-                    mode = cfg.get("bpl_mode", "steady_on")
-                    dev["onair85_mode"] = mode
-                    dev["sign_active"] = True
-                    _, mask = ONAIR85_MODES.get(mode, ONAIR85_MODES["steady_on"])
-                    pin_map = dev.get("onair85_pin_map", {"in1": 1, "in2": 2, "in3": 3, "in4": 4})
-                    for idx, k in enumerate(("in1", "in2", "in3", "in4")):
-                        pin = int(pin_map.get(k, idx + 1))
-                        if 1 <= pin <= 5:
-                            desired_by_dev[dev["id"]][pin] = bool(mask[idx])
-
-                elif dtype == "axia_node":
-                    pin = int(cfg.get("gpo_pin", 1))
-                    skey = f"_swap_p{pin}"
-                    if action == "swap":
-                        if rising:
-                            dev[skey] = not dev.get(skey, False)
-                        if not dev.get(skey, False):
-                            continue
-                    elif not active:
-                        continue
+                mode = cfg.get("bpl_mode", "steady_on")
+                dev["onair85_mode"] = mode
+                dev["sign_active"] = True
+                _, mask = ONAIR85_MODES.get(mode, ONAIR85_MODES["steady_on"])
+                pin_map = dev.get("onair85_pin_map", {"in1": 1, "in2": 2, "in3": 3, "in4": 4})
+                for idx, k in enumerate(("in1", "in2", "in3", "in4")):
+                    pin = int(pin_map.get(k, idx + 1))
                     if 1 <= pin <= 5:
-                        desired_by_dev[dev["id"]][pin] = True
+                        desired_by_dev[dev["id"]][pin] = bool(mask[idx])
 
-                else:
+            elif dtype in ("axia_node", "axia_console"):
+                pin = int(cfg.get("gpo_pin", 1))
+                skey = f"_swap_p{pin}"
+                if action == "swap":
+                    if rising:
+                        dev[skey] = not dev.get(skey, False)
+                    if not dev.get(skey, False):
+                        continue
+                elif not active:
+                    continue
+                if 1 <= pin <= 5:
+                    desired_by_dev[dev["id"]][pin] = True
+
+            else:
                     seg = cfg.get("segment", "red")
                     skey = f"_swap_{seg}"
                     if action == "swap":
@@ -981,8 +990,9 @@ async def on_startup() -> None:
 # ---------------------------------------------------------------------------
 class DeviceIn(BaseModel):
     name: str
-    device_type: str = "litt"
-    host: str
+    device_type: str = "axia_node"
+    parent_device_id: str = ""
+    host: str = ""
     port: int = 93
     enable_gpio: bool = True
     enable_audio: bool = False
@@ -1077,6 +1087,12 @@ async def get_state() -> JSONResponse:
 
 @app.post("/api/devices")
 async def add_device(payload: DeviceIn) -> JSONResponse:
+    data = payload.dict()
+    if data.get("parent_device_id"):
+        parent = next((d for d in controller.state.get("devices", []) if d["id"] == data["parent_device_id"]), None)
+        if parent:
+            data["host"] = parent.get("host", "")
+            data["port"] = int(parent.get("port", 93))
     dev = {
         "id": f"dev-{uuid.uuid4().hex[:6]}",
         "connected": False,
@@ -1086,7 +1102,7 @@ async def add_device(payload: DeviceIn) -> JSONResponse:
         "onair85_mode": "off",
         "sign_active": False,
         "audio_db": -60.0,
-        **payload.dict(),
+        **data,
     }
     controller.state.setdefault("devices", []).append(dev)
     save_state(controller.state)
@@ -1103,7 +1119,13 @@ async def update_device(dev_id: str, payload: DeviceIn) -> JSONResponse:
     dev = next((d for d in devices if d["id"] == dev_id), None)
     if not dev:
         raise HTTPException(status_code=404, detail="Device not found")
-    dev.update(payload.dict())
+    data = payload.dict()
+    if data.get("parent_device_id"):
+        parent = next((d for d in devices if d["id"] == data["parent_device_id"]), None)
+        if parent:
+            data["host"] = parent.get("host", "")
+            data["port"] = int(parent.get("port", 93))
+    dev.update(data)
     save_state(controller.state)
     controller.lwrp.sync_connections()
     controller.audio.sync_streams()
@@ -1670,11 +1692,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <input type="hidden" id="edit-device-id" value="" />
         <div class="grid grid-cols-2 gap-2.5">
           <div>
-            <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">DEVICE TYPE</label>
+            <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">DEVICE / FIXTURE TYPE</label>
             <select id="dev-type" onchange="toggleDeviceTypeFields()" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-sky-300 font-bold uppercase">
-              <option value="litt">YELLOWTEC LITT LIGHT</option>
-              <option value="titus_bpl">ON AIR LIGHT (ON-AIR 85)</option>
-              <option value="axia_node">AXIA XNODE / CONSOLE</option>
+              <optgroup label="NETWORK DEVICES">
+                <option value="axia_node">AXIA XNODE (GPIO / AUDIO)</option>
+                <option value="axia_console">AXIA CONSOLE (IQX / QUASAR / FUSION)</option>
+              </optgroup>
+              <optgroup label="TALLY FIXTURES (ATTACHED TO XNODE)">
+                <option value="litt">YELLOWTEC LITT LIGHT</option>
+                <option value="titus_bpl">ON AIR LIGHT (ON-AIR 85)</option>
+              </optgroup>
             </select>
           </div>
           <div>
@@ -1682,17 +1709,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <input id="dev-name" type="text" required placeholder="STUDIO A LITT" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100 uppercase" />
           </div>
         </div>
-        <div class="grid grid-cols-3 gap-2.5">
+        <div id="parent-xnode-section" class="hidden bg-zinc-950/80 border border-sky-800/60 p-3 rounded space-y-1.5">
+          <label class="block text-[10px] font-bold text-sky-300 uppercase">ATTACHED TO XNODE (PARENT DEVICE)</label>
+          <select id="dev-parent-id" onchange="onParentXnodeChange()" class="w-full bg-black border border-zinc-700 px-2.5 py-1.5 text-zinc-100 font-bold">
+            <option value="">-- STANDALONE / MANUAL IP --</option>
+          </select>
+          <p class="text-[9px] text-zinc-400">Inherits the xNode's IP address and shares its single LWRP connection.</p>
+        </div>
+        <div id="network-host-section" class="grid grid-cols-3 gap-2.5">
           <div class="col-span-2">
             <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">IP ADDRESS / HOST</label>
-            <input id="dev-host" type="text" required placeholder="192.168.1.50" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100" />
+            <input id="dev-host" type="text" placeholder="192.168.1.50" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100" />
           </div>
           <div>
             <label class="block text-[10px] font-bold text-zinc-400 uppercase mb-1">LWRP PORT</label>
-            <input id="dev-port" type="number" value="93" required class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100" />
+            <input id="dev-port" type="number" value="93" class="w-full bg-black border border-zinc-700 px-2.5 py-2 text-zinc-100" />
           </div>
         </div>
-        <div class="flex items-center gap-6 bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
+        <div id="capability-toggles-section" class="flex items-center gap-6 bg-zinc-950 border border-zinc-800 px-3 py-2 rounded">
           <label class="flex items-center gap-2 text-zinc-200 font-bold cursor-pointer">
             <input id="dev-enable-gpio" type="checkbox" checked onchange="toggleDeviceTypeFields()" class="accent-emerald-500 w-4 h-4" /> GPIO
           </label>
@@ -2196,13 +2230,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
     function renderDevicesMonitor() {
       const grid = document.getElementById('devices-grid');
-      const lights = devices.filter(d => d.device_type !== 'axia_node');
+      const lights = devices.filter(d => d.device_type !== 'axia_node' && d.device_type !== 'axia_console');
       if (!lights.length) {
         grid.innerHTML = `<div class="col-span-full text-center py-12 text-zinc-500 font-mono-tech text-xs border border-dashed border-zinc-800 rounded-xl">No tally lights configured. Open DEVICES to add a Yellowtec Litt or On-Air Light.</div>`;
         return;
       }
       grid.innerHTML = lights.map(dev => {
-        const dot = dev.connected ? 'bg-emerald-500' : 'bg-red-500';
+        const parent = dev.parent_device_id ? devices.find(x => x.id === dev.parent_device_id) : null;
+        const isOnline = parent ? parent.connected : dev.connected;
+        const dot = isOnline ? 'bg-emerald-500' : 'bg-red-500';
         if (dev.device_type === 'titus_bpl') {
           const active = dev.sign_active;
           const modeKey = dev.onair85_mode || 'off';
@@ -2245,27 +2281,30 @@ INDEX_HTML = r"""<!DOCTYPE html>
         return;
       }
       box.innerHTML = devices.map(dev => {
-        const isBpl = dev.device_type === 'titus_bpl', isNode = dev.device_type === 'axia_node';
+        const isBpl = dev.device_type === 'titus_bpl', isNode = dev.device_type === 'axia_node', isConsole = dev.device_type === 'axia_console';
         const hasGpio = dev.enable_gpio !== false, hasAudio = !!dev.enable_audio && !!(dev.lw_channel && dev.lw_channel.trim());
+        const parent = dev.parent_device_id ? devices.find(x => x.id === dev.parent_device_id) : null;
+        const isOnline = parent ? parent.connected : dev.connected;
         const outSquares = [1, 2, 3, 4, 5].map(p => {
           const on = !!(dev.pin_states && (dev.pin_states[p] || dev.pin_states[String(p)]));
           return `<span class="w-4 h-3.5 rounded-[2px] border ${on ? 'bg-red-500 border-red-400 shadow-[0_0_8px_rgba(239,68,68,0.65)]' : 'bg-[#2b0909] border-[#451212]'}"></span>`;
         }).join('');
-        const inSquares = isNode ? [1, 2, 3, 4, 5].map(p => {
+        const inSquares = (isNode || isConsole) ? [1, 2, 3, 4, 5].map(p => {
           const on = !!(dev.gpi_states && (dev.gpi_states[p] || dev.gpi_states[String(p)]));
           return `<span class="w-4 h-3.5 rounded-[2px] border ${on ? 'bg-emerald-500 border-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.65)]' : 'bg-[#092918] border-[#134229]'}"></span>`;
         }).join('') : '';
         const dbVal = typeof dev.audio_db === 'number' ? dev.audio_db : -60;
         const vuColor = dbVal > -6 ? 'bg-red-500' : (dbVal > -18 ? 'bg-amber-400' : 'bg-emerald-400');
-        const badge = isBpl ? 'ON AIR LIGHT' : (isNode ? 'AXIA XNODE / CONSOLE' : 'YELLOWTEC LITT LIGHT');
+        const badge = isBpl ? 'ON AIR LIGHT' : (isConsole ? 'AXIA CONSOLE' : (isNode ? 'AXIA XNODE' : 'YELLOWTEC LITT LIGHT'));
+        const viaMeta = parent ? `VIA ${parent.name} (${parent.host})` : `${dev.host}:${dev.port}`;
         return `<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-zinc-950 border border-zinc-800 rounded-lg px-4 py-3">
           <div class="space-y-1">
-            <div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full ${dev.connected ? 'bg-emerald-500' : 'bg-red-500'}"></span><span class="font-mono-tech font-extrabold text-sm text-zinc-100">${dev.name}</span><span class="text-[10px] font-mono-tech px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-sky-300">${badge}</span></div>
-            <div class="text-[11px] font-mono-tech text-zinc-400">${dev.host}:${dev.port}${hasGpio ? ' &bull; PORT ' + dev.gpio_port : ''}${hasAudio ? ' &bull; CH ' + dev.lw_channel : ''}</div>
+            <div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-500' : 'bg-red-500'}"></span><span class="font-mono-tech font-extrabold text-sm text-zinc-100">${dev.name}</span><span class="text-[10px] font-mono-tech px-1.5 py-0.5 bg-zinc-900 border border-zinc-700 text-sky-300">${badge}</span></div>
+            <div class="text-[11px] font-mono-tech text-zinc-400">${viaMeta}${hasGpio ? ' &bull; PORT ' + dev.gpio_port : ''}${hasAudio ? ' &bull; CH ' + dev.lw_channel : ''}</div>
           </div>
           <div class="flex flex-wrap items-center gap-4 shrink-0">
             ${hasAudio ? `<div class="flex flex-col gap-1 min-w-[110px]"><div class="flex justify-between text-[9px] font-mono-tech font-bold"><span class="text-sky-300">VU (${dev.lw_channel})</span><span class="text-zinc-400">${dbVal <= -59 ? '-INF' : dbVal.toFixed(0) + ' dB'}</span></div><div class="w-full h-3.5 bg-zinc-900 border border-zinc-700 rounded-[2px] p-[1px]"><div style="width:${dbToVuPercent(dbVal)}%" class="h-full ${vuColor}"></div></div></div>` : ''}
-            ${hasGpio && isNode ? `<div class="flex flex-col items-center gap-1"><span class="text-[9px] font-mono-tech font-bold text-zinc-400">INPUTS</span><div class="flex gap-1">${inSquares}</div></div>` : ''}
+            ${hasGpio && (isNode || isConsole) ? `<div class="flex flex-col items-center gap-1"><span class="text-[9px] font-mono-tech font-bold text-zinc-400">INPUTS</span><div class="flex gap-1">${inSquares}</div></div>` : ''}
             ${hasGpio ? `<div class="flex flex-col items-center gap-1"><span class="text-[9px] font-mono-tech font-bold text-zinc-400">OUTPUTS</span><div class="flex gap-1">${outSquares}</div></div>` : ''}
             <div class="flex items-center gap-2">
               <button onclick="openDeviceModal('${dev.id}')" class="px-3 py-1.5 rounded bg-sky-950/70 border border-sky-800 text-sky-300 font-mono-tech font-bold text-xs">EDIT</button>
@@ -2276,10 +2315,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
       }).join('');
     }
 
+    function onParentXnodeChange() {
+      const pid = document.getElementById('dev-parent-id').value;
+      const netSec = document.getElementById('network-host-section');
+      if (netSec) netSec.classList.toggle('hidden', !!pid);
+      if (pid) {
+        const p = devices.find(d => d.id === pid);
+        if (p) {
+          document.getElementById('dev-host').value = p.host || '';
+          document.getElementById('dev-port').value = p.port || 93;
+        }
+      }
+    }
+
     function toggleDeviceTypeFields() {
       const t = document.getElementById('dev-type').value;
-      const g = document.getElementById('dev-enable-gpio').checked;
-      const a = document.getElementById('dev-enable-audio').checked;
+      const isFixture = (t === 'litt' || t === 'titus_bpl');
+      const g = isFixture ? true : document.getElementById('dev-enable-gpio').checked;
+      const a = isFixture ? false : document.getElementById('dev-enable-audio').checked;
+      document.getElementById('parent-xnode-section').classList.toggle('hidden', !isFixture);
+      document.getElementById('capability-toggles-section').classList.toggle('hidden', isFixture);
+      if (isFixture) {
+        onParentXnodeChange();
+      } else {
+        document.getElementById('network-host-section').classList.remove('hidden');
+      }
       document.getElementById('gpio-settings-section').classList.toggle('hidden', !g);
       document.getElementById('audio-settings-section').classList.toggle('hidden', !a);
       document.getElementById('litt-pin-fields').classList.toggle('hidden', !g || t !== 'litt');
@@ -2287,12 +2347,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     function openDeviceModal(id) {
+      const parentSel = document.getElementById('dev-parent-id');
+      if (parentSel) {
+        const xnodes = devices.filter(d => d.device_type === 'axia_node' || d.device_type === 'axia_console');
+        parentSel.innerHTML = `<option value="">-- STANDALONE / MANUAL IP --</option>` + xnodes.map(x => `<option value="${x.id}">${x.name} (${x.host})</option>`).join('');
+      }
       if (id) {
         const d = devices.find(x => x.id === id);
         if (!d) return;
-        document.getElementById('device-modal-title').textContent = `EDIT DEVICE: ${d.name}`;
+        document.getElementById('device-modal-title').textContent = `EDIT: ${d.name}`;
         document.getElementById('edit-device-id').value = d.id;
-        document.getElementById('dev-type').value = d.device_type || 'litt';
+        document.getElementById('dev-type').value = d.device_type || 'axia_node';
+        document.getElementById('dev-parent-id').value = d.parent_device_id || '';
         document.getElementById('dev-name').value = d.name;
         document.getElementById('dev-host').value = d.host;
         document.getElementById('dev-port').value = d.port;
@@ -2308,9 +2374,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
           document.getElementById(`lbl-${c}`).value = Object.prototype.hasOwnProperty.call(lm, c) ? (lm[c] ?? '') : '';
         });
       } else {
-        document.getElementById('device-modal-title').textContent = 'ADD NEW DEVICE';
+        document.getElementById('device-modal-title').textContent = 'ADD NEW DEVICE / FIXTURE';
         document.getElementById('edit-device-id').value = '';
         document.getElementById('device-form').reset();
+        document.getElementById('dev-type').value = 'axia_node';
+        document.getElementById('dev-parent-id').value = '';
         document.getElementById('dev-port').value = 93;
         document.getElementById('dev-enable-gpio').checked = true;
         ['red', 'yellow', 'green', 'blue', 'white'].forEach(c => { document.getElementById(`lbl-${c}`).value = ''; });
@@ -2324,13 +2392,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     async function handleSaveDevice(e) {
       e.preventDefault();
       const editId = document.getElementById('edit-device-id').value;
+      const devType = document.getElementById('dev-type').value;
+      const isFixture = (devType === 'litt' || devType === 'titus_bpl');
+      const parentId = isFixture ? document.getElementById('dev-parent-id').value : '';
       const payload = {
         name: document.getElementById('dev-name').value.trim().toUpperCase(),
-        device_type: document.getElementById('dev-type').value,
+        device_type: devType,
+        parent_device_id: parentId,
         host: document.getElementById('dev-host').value.trim(),
         port: parseInt(document.getElementById('dev-port').value, 10) || 93,
-        enable_gpio: document.getElementById('dev-enable-gpio').checked,
-        enable_audio: document.getElementById('dev-enable-audio').checked,
+        enable_gpio: isFixture ? true : document.getElementById('dev-enable-gpio').checked,
+        enable_audio: isFixture ? false : document.getElementById('dev-enable-audio').checked,
         gpio_port: document.getElementById('dev-gpio').value.trim() || '1',
         active_low: document.getElementById('dev-polarity').value === 'true',
         segment_pin_map: {
@@ -2531,8 +2603,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
       ['input', 'gate', 'translator', 'delay', 'output'].forEach(k => document.getElementById(`nm-${k}-fields`).classList.toggle('hidden', n.kind !== k));
 
       if (n.kind === 'input') {
-        document.getElementById('nm-fader-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + devices.map(d => `<option value="${d.id}">${d.name} (${d.host})</option>`).join('');
-        document.getElementById('nm-gpi-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + devices.map(d => `<option value="${d.id}">${d.name} (${d.host})</option>`).join('');
+        const consoles = devices.filter(d => d.device_type === 'axia_console');
+        const netDevs = devices.filter(d => d.device_type === 'axia_node' || d.device_type === 'axia_console');
+        document.getElementById('nm-fader-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + (consoles.length ? consoles : netDevs).map(d => `<option value="${d.id}">${d.name} (${d.host})</option>`).join('');
+        document.getElementById('nm-gpi-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + netDevs.map(d => `<option value="${d.id}">${d.name} (${d.host})</option>`).join('');
         document.getElementById('nm-sil-device-preset').innerHTML = `<option value="">-- MANUAL --</option>` + devices.filter(d => d.lw_channel).map(d => `<option value="${d.id}">${d.name} (${d.lw_channel})</option>`).join('');
         document.getElementById('nm-mem-in-slot').innerHTML = memorySlots.map(m => `<option value="${m.id}">${m.name}</option>`).join('');
         document.getElementById('nm-timer-in-id').innerHTML = timers.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
@@ -2615,7 +2689,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const id = document.getElementById('nm-out-device').value;
       const dev = devices.find(d => d.id === id);
       const isMem = id === '__memory_slot__', isTmr = id === '__timer__';
-      const isBpl = dev && dev.device_type === 'titus_bpl', isNode = dev && dev.device_type === 'axia_node';
+      const isBpl = dev && dev.device_type === 'titus_bpl', isNode = dev && (dev.device_type === 'axia_node' || dev.device_type === 'axia_console');
       document.getElementById('nm-out-litt-wrap').classList.toggle('hidden', isMem || isTmr || isBpl || isNode);
       document.getElementById('nm-out-bpl-wrap').classList.toggle('hidden', isMem || isTmr || !isBpl);
       document.getElementById('nm-out-node-wrap').classList.toggle('hidden', isMem || isTmr || !isNode);
