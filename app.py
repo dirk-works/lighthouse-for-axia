@@ -128,7 +128,7 @@ def get_local_interface_ip(target_host: str) -> str:
 # Circular Event Logger + Optional UDP Syslog Forwarder
 # ---------------------------------------------------------------------------
 class EventLogger:
-    def __init__(self, max_entries: int = 400):
+    def __init__(self, max_entries: int = 1000):
         self.entries: List[Dict[str, str]] = []
         self.max_entries = max_entries
         self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -158,6 +158,7 @@ class LwrpManager:
     def __init__(self, controller: "PulseGridController"):
         self.ctrl = controller
         self.connections: Dict[str, asyncio.Task] = {}
+        self.lwcp_connections: Dict[str, asyncio.Task] = {}
         self.writers: Dict[str, asyncio.StreamWriter] = {}
         self.last_gpo_mask: Dict[Tuple[str, str], str] = {}
 
@@ -169,10 +170,70 @@ class LwrpManager:
                 self.connections[dev_id].cancel()
                 del self.connections[dev_id]
                 self.writers.pop(dev_id, None)
+        for dev_id in list(self.lwcp_connections.keys()):
+            if dev_id not in wanted_ids:
+                self.lwcp_connections[dev_id].cancel()
+                del self.lwcp_connections[dev_id]
         for dev in devices:
             dev_id = dev["id"]
             if dev_id not in self.connections or self.connections[dev_id].done():
                 self.connections[dev_id] = asyncio.create_task(self._device_loop(dev_id))
+            if dev.get("device_type") == "axia_node" and (dev_id not in self.lwcp_connections or self.lwcp_connections[dev_id].done()):
+                self.lwcp_connections[dev_id] = asyncio.create_task(self._lwcp_fader_loop(dev_id))
+
+    async def _lwcp_fader_loop(self, dev_id: str) -> None:
+        """Connect to Axia Console LWCP (TCP port 4010) to subscribe to FaCH#1..24 ON_State."""
+        while True:
+            dev = next((d for d in self.ctrl.state.get("devices", []) if d["id"] == dev_id), None)
+            if not dev:
+                return
+            host = dev.get("host", "").strip()
+            if not host:
+                await asyncio.sleep(5)
+                continue
+            writer = None
+            logged_raw = 0
+            try:
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, 4010), timeout=4.0)
+                self.ctrl.logger.log("LWCP", f"Connected to {dev['name']} ({host}:4010) for console faders", "INFO", self.ctrl.state.get("syslog"))
+                cmds = []
+                for ch in range(1, 25):
+                    cmds.append(f"SUB FaCH#{ch}")
+                    cmds.append(f"GET FaCH#{ch}")
+                writer.write(("\r\n".join(cmds) + "\r\n").encode("utf-8"))
+                await writer.drain()
+                while True:
+                    raw = await reader.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    if logged_raw < 5:
+                        logged_raw += 1
+                        self.ctrl.logger.log("LWCP", f"[{dev['name']}] RX: {line}", "INFO", self.ctrl.state.get("syslog"))
+                    # Match: INDI FaCH#1 ... ON_State=ON  or  FACH 1 ON_State:ON
+                    m_fach = re.search(r"FaCH#?\s*(\d+)\b(.*)$", line, re.IGNORECASE)
+                    if m_fach:
+                        ch_num = int(m_fach.group(1))
+                        rest = m_fach.group(2)
+                        m_on = re.search(r"\b(?:ON_State|ON|STATE)\s*[:=]\s*(ON|OFF|1|0|TRUE|FALSE)\b", rest, re.IGNORECASE)
+                        if m_on:
+                            is_on = m_on.group(1).upper() in ("ON", "1", "TRUE")
+                            host_faders = self.ctrl.fader_cache.setdefault(host, {})
+                            if host_faders.get(ch_num) != is_on:
+                                host_faders[ch_num] = is_on
+                                self.ctrl.logger.log("LWCP", f"[{dev['name']}] Fader {ch_num} -> {'ON' if is_on else 'OFF'}", "INFO", self.ctrl.state.get("syslog"))
+                                await self.ctrl.evaluate_and_apply()
+            except Exception as exc:
+                self.ctrl.logger.log("LWCP", f"LWCP error on {dev['name']} ({host}:4010): {type(exc).__name__} {exc}", "WARN", self.ctrl.state.get("syslog"))
+            finally:
+                if writer:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+            await asyncio.sleep(5.0)
 
     async def _device_loop(self, dev_id: str) -> None:
         while True:
@@ -253,10 +314,15 @@ class LwrpManager:
             port_str, mask = m_gpi.group(1), m_gpi.group(2)
             active_low = dev.get("active_low", True)
             gpi_states = dev.setdefault("gpi_states", {str(i): False for i in range(1, 6)})
+            new_map = {}
             for idx, ch in enumerate(mask, start=1):
                 is_active = (ch == "l") if active_low else (ch == "H")
                 gpi_states[str(idx)] = is_active
-            self.ctrl.gpi_cache[(dev["host"], str(port_str))] = {i: gpi_states[str(i)] for i in range(1, 6)}
+                new_map[idx] = is_active
+            prev_map = self.ctrl.gpi_cache.get((dev["host"], str(port_str)))
+            if prev_map != new_map:
+                self.ctrl.logger.log("LWRP", f"[{dev['name']}] GPI Port {port_str} -> {mask}", "INFO", self.ctrl.state.get("syslog"))
+            self.ctrl.gpi_cache[(dev["host"], str(port_str))] = new_map
             await self.ctrl.evaluate_and_apply()
             return
 
@@ -328,6 +394,11 @@ class LwrpManager:
                 self.ctrl.logger.log("AUDIO", f"[{dev['name']}] Raw LWRP Meter line: {line}", "INFO", self.ctrl.state.get("syslog"))
             return
 
+        if line.upper().startswith("ERROR") and not dev.get("_logged_lwrp_err"):
+            dev["_logged_lwrp_err"] = True
+            self.ctrl.logger.log("LWRP", f"[{dev['name']}] Device replied: {line}", "WARN", self.ctrl.state.get("syslog"))
+            return
+
     async def set_gpo_pins(self, dev: Dict[str, Any], desired_pins: Dict[int, bool]) -> None:
         if dev.get("enable_gpio") is False:
             return
@@ -350,9 +421,10 @@ class LwrpManager:
         writer = self.writers.get(dev_id)
         if writer and not writer.is_closing():
             try:
-                cmd = f"GPO {port_str} {mask}\r\n".encode("utf-8")
-                writer.write(cmd)
+                cmd_str = f"GPO {port_str} {mask}"
+                writer.write((cmd_str + "\r\n").encode("utf-8"))
                 await writer.drain()
+                self.ctrl.logger.log("LWRP", f"[{dev['name']}] TX: {cmd_str}", "INFO", self.ctrl.state.get("syslog"))
             except Exception as exc:
                 self.ctrl.logger.log("LWRP", f"Failed sending GPO to {dev['name']}: {exc}", "ERROR", self.ctrl.state.get("syslog"))
 
@@ -366,13 +438,17 @@ class _LivewireRtpProtocol(asyncio.DatagramProtocol):
         self.stream_key = stream_key
         self.mcast_ip = mcast_ip
         self.logged_first = False
+        self.logged_any_pkt = False
 
     def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
-        if len(data) < 60:
+        if len(data) < 16:
             return
         b0 = data[0]
         pt = data[1] & 0x7F
-        # Ignore Livewire clock/control packets (PT 100/101/etc.); only meter audio RTP payloads (PT 96-99, 10, 11)
+        if not self.logged_any_pkt:
+            self.logged_any_pkt = True
+            self.monitor.ctrl.logger.log("AUDIO", f"First UDP packet on {self.mcast_ip}:5004 from {addr[0]} (len={len(data)}, PT={pt})", "INFO", self.monitor.ctrl.state.get("syslog"))
+        # Ignore Livewire clock/control packets; accept common audio RTP payload types
         if pt not in (10, 11, 96, 97, 98, 99):
             return
         cc = b0 & 0x0F
@@ -624,6 +700,11 @@ class PulseGridController:
             else:
                 self.silence_since.pop(nid, None)
                 is_silent = sim
+            prev_sil = getattr(self, "_prev_silence_state", {})
+            if prev_sil.get(nid) != is_silent:
+                prev_sil[nid] = is_silent
+                self._prev_silence_state = prev_sil
+                self.logger.log("AUDIO", f"Silence Sensor '{node.get('title', nid)}' ({stream_key}) -> {'AudioSilent' if is_silent else 'AudioPresent'} (level={cur_db:.1f} dBFS, thresh={thresh:.1f} dBFS)", "WARN" if is_silent else "INFO", self.state.get("syslog"))
             return ("AudioSilent" if is_silent else "AudioPresent", is_silent)
 
         # Default: GPI PinState
@@ -867,7 +948,7 @@ class PulseGridController:
             "sched_templates": self.state.get("sched_templates", []),
             "sched_calendars": self.state.get("sched_calendars", []),
             "syslog": self.state.get("syslog", {"enabled": False, "host": "", "port": 514}),
-            "logs": self.logger.entries[-150:],
+            "logs": self.logger.entries[-300:],
             "sim_inputs": self.sim_inputs,
         }
 
