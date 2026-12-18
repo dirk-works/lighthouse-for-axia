@@ -1379,6 +1379,88 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .anim-sos { animation: pg-sos 2.8s infinite; }
     .anim-half_brightness { opacity: 0.62; }
     .anim-quarter_bright { opacity: 0.38; }
+    /* Red-to-Blue ON-AIR 85 Dual-Color Animations */
+    @keyframes pg-bpl-rb-flash {
+      0%, 49% {
+        background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%);
+        border-color: #ef4444;
+        box-shadow: 0 0 22px rgba(239, 68, 68, 0.75);
+      }
+      50%, 100% {
+        background: linear-gradient(135deg, rgba(29, 78, 216, 0.32) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.34) 100%);
+        border-color: #3b82f6;
+        box-shadow: 0 0 22px rgba(37, 99, 235, 0.70);
+      }
+    }
+    @keyframes pg-bpl-rb-double {
+      0%, 14%, 28%, 42% {
+        background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%);
+        border-color: #ef4444;
+        box-shadow: 0 0 22px rgba(239, 68, 68, 0.75);
+      }
+      15%, 27%, 43%, 100% {
+        background: linear-gradient(135deg, rgba(29, 78, 216, 0.32) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.34) 100%);
+        border-color: #3b82f6;
+        box-shadow: 0 0 22px rgba(37, 99, 235, 0.70);
+      }
+    }
+    @keyframes pg-bpl-rb-triple {
+      0%, 10%, 20%, 30%, 40%, 50% {
+        background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%);
+        border-color: #ef4444;
+        box-shadow: 0 0 22px rgba(239, 68, 68, 0.75);
+      }
+      11%, 19%, 31%, 39%, 51%, 100% {
+        background: linear-gradient(135deg, rgba(29, 78, 216, 0.32) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.34) 100%);
+        border-color: #3b82f6;
+        box-shadow: 0 0 22px rgba(37, 99, 235, 0.70);
+      }
+    }
+    @keyframes pg-bpl-rb-pulse {
+      0%, 100% {
+        background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%);
+        border-color: #ef4444;
+        box-shadow: 0 0 22px rgba(239, 68, 68, 0.75);
+      }
+      50% {
+        background: linear-gradient(135deg, rgba(29, 78, 216, 0.32) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.34) 100%);
+        border-color: #3b82f6;
+        box-shadow: 0 0 22px rgba(37, 99, 235, 0.70);
+      }
+    }
+    @keyframes pg-bpl-rb-heartbeat {
+      0%, 14%, 28%, 44% {
+        background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%);
+        border-color: #ef4444;
+        box-shadow: 0 0 22px rgba(239, 68, 68, 0.75);
+      }
+      18%, 24%, 55%, 100% {
+        background: linear-gradient(135deg, rgba(29, 78, 216, 0.32) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.34) 100%);
+        border-color: #3b82f6;
+        box-shadow: 0 0 22px rgba(37, 99, 235, 0.70);
+      }
+    }
+    @keyframes pg-bpl-rb-sos {
+      0%, 6%, 12%, 18%, 24%, 30%, 38%, 50%, 56%, 68%, 74%, 86%, 90%, 94% {
+        background: linear-gradient(135deg, rgba(239, 68, 68, 0.34) 0%, rgba(35, 10, 14, 0.72) 50%, rgba(220, 38, 38, 0.36) 100%);
+        border-color: #ef4444;
+        box-shadow: 0 0 22px rgba(239, 68, 68, 0.75);
+      }
+      7%, 11%, 19%, 23%, 31%, 37%, 51%, 55%, 69%, 73%, 87%, 89%, 95%, 100% {
+        background: linear-gradient(135deg, rgba(29, 78, 216, 0.32) 0%, rgba(15, 23, 42, 0.72) 50%, rgba(37, 99, 235, 0.34) 100%);
+        border-color: #3b82f6;
+        box-shadow: 0 0 22px rgba(37, 99, 235, 0.70);
+      }
+    }
+    .bpl-rb-flashing, .bpl-rb-blink { animation: pg-bpl-rb-flash 0.9s infinite; }
+    .bpl-rb-slow_flash { animation: pg-bpl-rb-flash 1.8s infinite; }
+    .bpl-rb-fast_flash, .bpl-rb-flash { animation: pg-bpl-rb-flash 0.35s infinite; }
+    .bpl-rb-crazy_flash { animation: pg-bpl-rb-flash 0.16s infinite; }
+    .bpl-rb-double_pulse { animation: pg-bpl-rb-double 1.2s infinite; }
+    .bpl-rb-triple_flash, .bpl-rb-triple_strobe { animation: pg-bpl-rb-triple 1.3s infinite; }
+    .bpl-rb-pulse, .bpl-rb-around_world { animation: pg-bpl-rb-pulse 1.4s ease-in-out infinite; }
+    .bpl-rb-heartbeat { animation: pg-bpl-rb-heartbeat 1.3s infinite; }
+    .bpl-rb-sos { animation: pg-bpl-rb-sos 2.8s infinite; }
     .flow-grid-bg { background-color: #09090b; background-image: radial-gradient(rgba(161, 161, 170, 0.14) 1.25px, transparent 1.25px); background-size: 20px 20px; }
     .flow-node { position: absolute; width: 200px; border-radius: 6px; background: #141417; border: 1px solid #3f3f46; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65); cursor: grab; z-index: 10; }
     .flow-node.node-active { border-color: #10b981; box-shadow: 0 0 16px rgba(16, 185, 129, 0.45); }
@@ -2125,7 +2207,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
           const active = dev.sign_active;
           const modeKey = dev.onair85_mode || 'off';
           const modeLabel = (ONAIR85_MODES[modeKey] || ONAIR85_MODES.off).label.toUpperCase();
-          const animClass = active && modeKey !== 'steady_on' && modeKey !== 'off' ? `anim-${modeKey}` : '';
+          const isAnimated = active && modeKey !== 'steady_on' && modeKey !== 'off' && modeKey !== 'half_brightness' && modeKey !== 'quarter_bright';
+          const animClass = isAnimated
+            ? (dev.standby_blue ? `bpl-rb-${modeKey}` : `anim-${modeKey}`)
+            : (active && modeKey !== 'steady_on' && modeKey !== 'off' ? `anim-${modeKey}` : '');
           const bladeClass = active ? `bpl-onair-red ${animClass}` : (dev.standby_blue ? 'bpl-standby-blue' : 'bpl-dark-off');
           const stroke = active ? '#fca5a5' : (dev.standby_blue ? '#93c5fd' : '#52525b');
           const glow = active ? '#ef4444' : (dev.standby_blue ? '#3b82f6' : '#3f3f46');
